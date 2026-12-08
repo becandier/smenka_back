@@ -1,12 +1,17 @@
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from fastapi import APIRouter, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.api.deps import CurrentUserDep, SessionDep
 from src.app.models.checklist import ChecklistTemplate, ChecklistTemplateItem
+from src.app.models.checklist_notification import ChecklistNotificationRule
 from src.app.schemas.base import ApiResponse
 from src.app.schemas.checklist import (
+    ChecklistNotificationRuleInput,
+    ChecklistNotificationRuleResponse,
     ItemsReorderRequest,
     TemplateCreate,
     TemplateDeletedResponse,
@@ -27,7 +32,47 @@ router = APIRouter(
 )
 
 
-def _template_to_response(template: ChecklistTemplate, items_count: int) -> dict[str, Any]:
+def _rules_to_specs(
+    rules: Sequence[ChecklistNotificationRuleInput],
+) -> list[tpl_service.NotificationRuleSpec]:
+    return [
+        tpl_service.NotificationRuleSpec(
+            id=rule.id,
+            anchor=rule.anchor,
+            offset_minutes=rule.offset_minutes,
+            recipient=rule.recipient,
+        )
+        for rule in rules
+    ]
+
+
+def _rules_to_response(
+    rules: Sequence[ChecklistNotificationRule],
+) -> list[ChecklistNotificationRuleResponse]:
+    return [
+        ChecklistNotificationRuleResponse(
+            id=str(rule.id),
+            anchor=rule.anchor.value,
+            offset_minutes=rule.offset_minutes,
+            recipient=rule.recipient.value,
+            position=rule.position,
+        )
+        for rule in rules
+    ]
+
+
+async def _template_rules(
+    session: AsyncSession, template_id: uuid.UUID
+) -> list[ChecklistNotificationRuleResponse]:
+    rules = await tpl_service.get_notification_rules_for_templates(session, [template_id])
+    return _rules_to_response(rules.get(template_id, []))
+
+
+def _template_to_response(
+    template: ChecklistTemplate,
+    items_count: int,
+    notification_rules: list[ChecklistNotificationRuleResponse],
+) -> dict[str, Any]:
     return TemplateResponse(
         id=str(template.id),
         name=template.name,
@@ -38,6 +83,7 @@ def _template_to_response(template: ChecklistTemplate, items_count: int) -> dict
         deleted_at=template.deleted_at,
         created_at=template.created_at,
         updated_at=template.updated_at,
+        notification_rules=notification_rules,
     ).model_dump(mode="json")
 
 
@@ -52,7 +98,10 @@ def _item_to_response(item: ChecklistTemplateItem) -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
-def _template_detail_to_response(template: ChecklistTemplate) -> dict[str, Any]:
+def _template_detail_to_response(
+    template: ChecklistTemplate,
+    notification_rules: list[ChecklistNotificationRuleResponse],
+) -> dict[str, Any]:
     return TemplateDetailResponse(
         id=str(template.id),
         name=template.name,
@@ -63,6 +112,7 @@ def _template_detail_to_response(template: ChecklistTemplate) -> dict[str, Any]:
         created_at=template.created_at,
         updated_at=template.updated_at,
         items=[_item_to_response(it) for it in sorted(template.items, key=lambda x: x.position)],
+        notification_rules=notification_rules,
     ).model_dump(mode="json")
 
 
@@ -70,7 +120,10 @@ def _template_detail_to_response(template: ChecklistTemplate) -> dict[str, Any]:
     "",
     status_code=201,
     summary="Создать шаблон чек-листа",
-    description="Создаёт шаблон чек-листа. Доступно владельцу и админам.",
+    description=(
+        "Создаёт шаблон чек-листа. Необязательное `notification_rules` — правила "
+        "уведомлений (до 5). Доступно владельцу и админам."
+    ),
 )
 async def create_template(
     org_id: uuid.UUID,
@@ -85,9 +138,11 @@ async def create_template(
         body.type,
         body.is_required,
         user.id,
+        notification_rules=_rules_to_specs(body.notification_rules),
     )
+    rules = await _template_rules(session, template.id)
     await session.commit()
-    return ApiResponse.success(_template_to_response(template, 0))
+    return ApiResponse.success(_template_to_response(template, 0, rules))
 
 
 @router.get(
@@ -109,9 +164,17 @@ async def list_templates(
         user.id,
         include_deleted=include_deleted,
     )
+    # Полный список правил у каждого элемента: правил не больше 5 на шаблон,
+    # один дополнительный запрос на всю страницу (checklist_notifications).
+    rules_by_template = await tpl_service.get_notification_rules_for_templates(
+        session, [t.id for t, _ in templates]
+    )
     return ApiResponse.success(
         TemplateListResponse(
-            items=[_template_to_response(t, c) for t, c in templates],
+            items=[
+                _template_to_response(t, c, _rules_to_response(rules_by_template.get(t.id, [])))
+                for t, c in templates
+            ],
         ).model_dump(mode="json")
     )
 
@@ -136,7 +199,7 @@ async def get_template_detail(
     schedule_ids = (await get_schedule_ids_for_templates(session, [template.id])).get(
         template.id, []
     )
-    response = _template_detail_to_response(template)
+    response = _template_detail_to_response(template, await _template_rules(session, template.id))
     response["schedule_ids"] = [str(schedule_id) for schedule_id in schedule_ids]
     return ApiResponse.success(response)
 
@@ -145,7 +208,10 @@ async def get_template_detail(
     "/{template_id}",
     summary="Обновить шаблон",
     description=(
-        "Обновляет поля шаблона (передавайте только изменяемые). Доступно владельцу и админам."
+        "Обновляет поля шаблона (передавайте только изменяемые). `notification_rules`, "
+        "если передано, — полный желаемый список правил уведомлений: элемент с `id` "
+        "обновляет правило на месте, без `id` — создаёт, отсутствующие удаляются. "
+        "Доступно владельцу и админам."
     ),
 )
 async def update_template(
@@ -163,9 +229,15 @@ async def update_template(
         name=body.name,
         type_=body.type,
         is_required=body.is_required,
+        notification_rules=(
+            _rules_to_specs(body.notification_rules)
+            if body.notification_rules is not None
+            else None
+        ),
     )
+    rules = await _template_rules(session, template.id)
     await session.commit()
-    return ApiResponse.success(_template_to_response(template, items_count))
+    return ApiResponse.success(_template_to_response(template, items_count, rules))
 
 
 @router.delete(
@@ -202,8 +274,9 @@ async def restore_template(
     template, items_count = await tpl_service.restore_template(
         session, org_id, template_id, user.id
     )
+    rules = await _template_rules(session, template.id)
     await session.commit()
-    return ApiResponse.success(_template_to_response(template, items_count))
+    return ApiResponse.success(_template_to_response(template, items_count, rules))
 
 
 @router.post(

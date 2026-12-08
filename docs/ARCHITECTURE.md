@@ -1,6 +1,24 @@
 # Архитектура — текущее состояние
 
-Последнее обновление: 2026-12-08 (shift_personal_guard — персональная смена
+Последнее обновление: 2026-12-08 (checklist_notifications — напоминания по
+чек-листам и эскалация руководителям). Две новые таблицы:
+`checklist_notification_rules` (до 5 правил на шаблон: `anchor`
+`after_start`/`before_end`, `offset_minutes` 1–1440, `recipient`
+`employee`/`managers`, `position`) и `checklist_notification_jobs` (задания-снимки
+правил по экземплярам, создаются на старте смены), колонка
+`organization_settings.checklist_incomplete_notify` (default `true`). Шаблоны
+чек-листов: `notification_rules` в POST/PATCH (PATCH — полный желаемый список) и в
+GET (деталь и **каждый элемент списка — полный список правил**, не
+`notification_rules_count`: правил ≤5 на шаблон, страница добирает их одним
+запросом). Beat `dispatch_checklist_notifications` (60 с) шлёт
+`checklist_reminder`/`checklist_overdue`, финализация чек-листов —
+`checklist_incomplete`. `GET /notifications`: в элементе ленты новое поле
+`organization_id` (`uuid | null`, дополнение аналитика по итогам admin-трека);
+`total` в ответе уже был. Новые коды `CHECKLIST_NOTIFICATION_RULES_LIMIT`/`_RULE_DUPLICATE` (422),
+`CHECKLIST_NOTIFICATION_RULE_NOT_FOUND` (404). Миграция `e1f2a3b4c5d6`.
+Подробности — секция «Уведомления по чек-листам (`checklist_notifications`)» ниже.
+
+Предыдущее обновление: 2026-12-08 (shift_personal_guard — персональная смена
 участника организации только явно). `POST /shifts/start` принимает additive-поле
 `personal_confirmed: bool = false`. Правило старта: без `organization_id` (или с
 `null`/пустой строкой) пользователь, у которого есть хотя бы одна строка
@@ -376,6 +394,118 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 
 **Тесты** — `tests/test_access_profiles.py`: CRUD и валидация, выдача, матрица «view читает / 403 на мутацию; manage мутирует; без раздела — 403» для каждого раздела каталога (тест сверяет покрытие матрицы с `ACCESS_SECTIONS`), эскалация, `my_permissions`, закрытие `GET /organizations/{id}`, исключения `allow_super_admin=False`, аудит.
 
+## Уведомления по чек-листам (`checklist_notifications`)
+
+ТЗ `../docs/tasks/checklist_notifications/backend.md`. Модели —
+`models/checklist_notification.py`, логика — `services/checklist_notification.py`,
+CRUD правил — `services/checklist_template.py`, Beat — `tasks/checklist_notifications.py`.
+
+**Правила шаблона** (`checklist_notification_rules`). До 5 на шаблон (лимит в
+сервисе, `422 CHECKLIST_NOTIFICATION_RULES_LIMIT`), CHECK `offset_minutes BETWEEN 1
+AND 1440`, UNIQUE `(template_id, anchor, offset_minutes, recipient)` —
+**DEFERRABLE INITIALLY DEFERRED**: PATCH обновляет правила на месте по `id`, и обмен
+значениями двух правил в одном запросе при немедленной проверке упал бы на
+промежуточном состоянии. Дубли во входном списке (тот же ключ или тот же `id`
+дважды) отсекает сервис (`422 CHECKLIST_NOTIFICATION_RULE_DUPLICATE`), `id` не этого
+шаблона — `404 CHECKLIST_NOTIFICATION_RULE_NOT_FOUND`; порядок проверок: лимит →
+дубль → принадлежность `id`. Отказ по правилам не оставляет частично применённый
+PATCH: правила обрабатываются до правки полей шаблона, `POST` с `id` в правилах
+отбивается до вставки шаблона. Конкурентные PATCH одного шаблона сериализуются
+`SELECT ... FOR UPDATE` строки шаблона. Правка правил обновляет `updated_at` шаблона.
+Права — как у остальных операций шаблона (`checklist_templates` view/manage,
+запись — с проверкой подписки). В ответах шаблона (`POST`/`PATCH`/`restore`/деталь/
+элемент списка) — `notification_rules: [{id, anchor, offset_minutes, recipient,
+position}]` по `position`.
+
+**R1 — планирование** (`schedule_jobs_for_instances`, вызывается в конце
+`create_instances_for_shift`, только орг-смены). Для каждого созданного `pending`-
+экземпляра с шаблоном — задание на каждое правило шаблона (снимок `recipient`/
+`anchor`/`offset_minutes`). `compute_due_at`: `after_start` — от
+`max(scheduled_start_at, started_at)` при графике, иначе от `started_at`;
+`before_end` — `scheduled_end_at − offset` только при графике и только если срок
+позже `started_at`. Экземпляр сразу `completed` — заданий нет. Изменения правил на
+созданные задания не влияют; удаление правила обнуляет `rule_id` (FK `ON DELETE SET
+NULL`).
+
+**R2 — отправка** (`dispatch_due_jobs` + Beat `dispatch_checklist_notifications`,
+60 с). Пачка ≤64 `pending`-заданий с `due_at <= now` (частичный индекс
+`ix_checklist_notification_jobs_pending_due_at`) под `FOR UPDATE SKIP LOCKED`,
+одна пачка — одна транзакция (уведомления + статус задания), до 50 пачек за
+запуск — 3200 заданий за тик, очередь после часов простоя разбирается за несколько
+тиков. Пачка 64, а не больше: каждое задание — свой SAVEPOINT, а свыше 64
+подтранзакций в транзакции PostgreSQL переполняет кэш subxid в снапшотах
+(suboverflow — замедление чтения во всех сессиях). Причины пропуска по порядку: `rule_deleted` (`rule_id IS NULL`) →
+`completed` → `shift_finished` (смена `finished`, в т.ч. в окне дозаполнения, или
+`is_deleted`) → `org_inactive` (организация удалена или эффективный статус
+подписки в `READ_ONLY_STATUSES`; нет строки подписки — активна, как
+`require_active_subscription`) → `not_member` (только `recipient=employee`:
+пользователь смены больше не участник организации — членство удалено; эскалация
+руководителям по такой смене уходит) → отправка: `employee` → `checklist_reminder`
+пользователю смены, `managers` → `checklist_overdue` каждому руководителю, нет
+руководителей → `no_recipients`. Обработанное задание получает `processed_at` и
+больше в выборку не попадает. **Изоляция сбоев:** каждое задание пачки — свой
+SAVEPOINT (`begin_nested`); исключение откатывает только его уведомления, задание
+помечается `skipped` с `skip_reason='error'` (вторым SAVEPOINT) и пишется
+`checklist_notification_job_failed` (structlog: `job_id`, `organization_id`, тип и
+место исключения — без текста сообщения, в нём бывают персональные данные). Если
+не удалась и пометка — задание остаётся `pending` и повторится следующим тиком, но
+остальные задания пачки всё равно отрабатываются. Контекст пачки (организации, подписки, имена, точки,
+руководители по организации) грузится пакетно (`_Lookup`).
+
+**R3 — закрытие смены** (`notify_shift_checklists_incomplete`). Оба пути
+финализации — async `finalize_shift_checklists` (ручное завершение и inline
+авто-финиш при `checklist_grace_minutes = 0`) и sync `_finalize_shift_checklists_sync`
+(Celery авто-финиш при `grace = 0` и `finalize_expired_checklist_grace_periods`) —
+делают `UPDATE ... RETURNING` и передают только экземпляры, переведённые в
+`incomplete` этим вызовом: переход однократный, повторная финализация ничего не
+возвращает и дубля не шлёт. Одно `checklist_incomplete` на смену каждому
+руководителю со списком названий (по `created_at`). Условия: `checklist_incomplete_
+notify` (нет строки настроек — `true`) и активная организация. Момент закрытия для
+текста передаётся явно (`finished_at`), потому что финализация идёт до записи
+`shift.finished_at`. **Изоляция:** все пути вызывают R3 через
+`notify_shift_checklists_incomplete_safely` — свой SAVEPOINT и `except Exception` с
+логом `checklist_incomplete_notify_failed` (`shift_id`, `organization_id`, тип и
+место исключения, без текста). Сбой теряет только уведомление: `finish_shift` не
+отдаёт 500, а Beat-авто-финиш и финализация окна дозаполнения не откатываются для
+остальных смен своей транзакции. Async-путь вызывает обёртку через `run_sync`.
+
+**R4 — руководители** (`manager_user_ids`): owner + участники `admin` + `employee` с
+живым профилем, где `checklist_instances` не ниже `view` (`profile_permissions` +
+`level_covers` — та же логика, что `has_permission`, без `super_admin`). Пользователь
+смены исключается, даже если сам руководитель. **Одна реализация на оба режима:**
+R2–R4 написаны на sync `Session`; async-путь вызывает их через
+`AsyncSession.run_sync` в той же транзакции. Тесты гоняют ту же sync-логику через
+`run_sync` на SAVEPOINT-сессии, Celery-обёртки — в `tests/test_tasks.py`.
+
+**Тексты** (`organizations.timezone`, `HH:MM`, `DD.MM HH:MM` если дата момента по
+местному времени не сегодняшняя): время смены — **фактический** `started_at` (и
+`finished_at` для R3), имя — `display_name`, иначе `users.name`; точка — только если
+есть у смены. `title` обрезается до 255 символов (колонка `VARCHAR(255)`).
+Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
+(без `null` у экземпляров без шаблона), `employee_user_id`, `employee_member_id`
+(`null`, если членства уже нет).
+
+**Лента.** `NotificationOut` (элемент `GET /notifications` и ответ
+`POST /notifications/{id}/read`) отдаёт `organization_id` верхнего уровня — колонка
+была и раньше, поле только добавлено. Админке оно нужно для метки организации и
+переключения при переходе: у `shift_manual_changed`/`payroll_adjustment_changed`
+организации в `payload` нет. Мобилка поле игнорирует.
+
+**Миграция `e1f2a3b4c5d6`** начинается с `SET LOCAL lock_timeout = '5s'`: при занятых
+`checklist_templates`/`checklist_instances`/`organizations`/`organization_settings`
+она падает через 5 с, а не выстраивает очередь запросов за своей блокировкой.
+
+**Известные ограничения.**
+- Правка `started_at` открытой смены админом не пересчитывает `due_at` уже
+  созданных заданий: срок считается один раз, на старте смены.
+- Ретенции для `checklist_notification_jobs` пока нет — обработанные задания
+  копятся; удаляются только каскадом вместе с экземпляром или организацией.
+- R3 в Beat-задачах авто-финиша и финализации окна — SAVEPOINT на каждую смену в
+  одной транзакции задачи. Если за тик закрывается больше 64 смен с невыполненными
+  чек-листами, транзакция на время прогона уходит в suboverflow. Это
+  кратковременная деградация чтения, не ошибка. Решается нарезкой этих задач на
+  пачки, если упрёмся.
+
 ## Модели (SQLAlchemy)
 
 | Модель | Таблица | Описание |
@@ -402,7 +532,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | `PayrollAdjustment` | `payroll_adjustments` | Ручное начисление/удержание (`manual_time_entry`): org_id→CASCADE, member_id→organization_members CASCADE, shift_id nullable→SET NULL (необязательная привязка), category_id nullable→`payroll_adjustment_categories` SET NULL (`payroll_breakdown`, индекс `ix_payroll_adjustments_category_id`; NULL — «Без категории»; ссылка, не снимок — переименование категории видно везде), **amount_minor int, знаковая сумма (> 0 доплата, < 0 удержание), CHECK `!= 0`**, currency RUB, reason VARCHAR(200), comment nullable VARCHAR(500), occurred_at, created_by_user_id, is_deleted/deleted_by_user_id/deleted_at — отмена=soft-delete, created/updated_at. Индексы `(org_id,is_deleted)`, `(member_id,is_deleted)`, `(occurred_at)`. Без шаблонов (в отличие от `Penalty`) — симметрия «плюс/минус» без снимка reason/amount из справочника |
 | `OrganizationRole` | `organization_roles` | Кастомная роль организации (org_id, name) |
 | `WorkLocation` | `work_locations` | Рабочая точка (org_id, name, lat, lng, radius, address nullable VARCHAR512 — читаемый адрес, геокодинг в админке) |
-| `OrganizationSettings` | `organization_settings` | Настройки организации (geo, **require_work_location bool NOT NULL default false** — требовать точку при старте, лимиты пауз; **auto_finish_hours удалён** (work_schedules) — заменён на **auto_finish_by_schedule bool default true**, **require_schedule bool default false**, **late_tolerance_minutes int default 0** (0–120), **overtime_request_days int default 7** (1–90), **early_start_minutes int default 0** (0–240, schedule_window_enforcement — допуск на ранний старт до планового начала графика), **checklist_grace_minutes int NOT NULL default 30** (0–240, `checklist_grace_period` — окно дозаполнения чек-листа после закрытия смены; `0` = дозаполнение запрещено, прежнее поведение)) |
+| `OrganizationSettings` | `organization_settings` | Настройки организации (geo, **require_work_location bool NOT NULL default false** — требовать точку при старте, лимиты пауз; **auto_finish_hours удалён** (work_schedules) — заменён на **auto_finish_by_schedule bool default true**, **require_schedule bool default false**, **late_tolerance_minutes int default 0** (0–120), **overtime_request_days int default 7** (1–90), **early_start_minutes int default 0** (0–240, schedule_window_enforcement — допуск на ранний старт до планового начала графика), **checklist_grace_minutes int NOT NULL default 30** (0–240, `checklist_grace_period` — окно дозаполнения чек-листа после закрытия смены; `0` = дозаполнение запрещено, прежнее поведение), **checklist_incomplete_notify bool NOT NULL default true** (`checklist_notifications` — уведомлять руководителей о смене, закрытой с невыполненным обязательным чек-листом)) |
 | `ChecklistTemplate` | `checklist_templates` | Шаблон чек-листа (org_id, name, type, is_required, is_deleted + deleted_at/deleted_by_user_id — soft-delete, `unified_soft_delete`) |
 | `ChecklistTemplateItem` | `checklist_template_items` | Пункт шаблона (text, is_required, position, **photo_requirement** none/optional/required, **photo_source** camera/camera_or_gallery — VARCHAR32, дефолты none/camera) |
 | `ChecklistRoleAssignment` | `checklist_role_assignments` | Привязка шаблона к роли |
@@ -412,12 +542,14 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | `ChecklistInstance` | `checklist_instances` | Экземпляр (снимок) чек-листа в смене (status: pending/completed/incomplete). Индексы: `shift_id`, **`template_id`** (checklist_reports — основной фильтр реестра), составной **`(shift_id, status)`** (checklist_reports — агрегаты сводки/фильтры) |
 | `ChecklistInstanceItem` | `checklist_instance_items` | Заполненный пункт (is_completed, comment, completed_at, change_count, **photo_requirement**/**photo_source** — снимок настроек фото на старте смены) |
 | `ChecklistItemPhoto` | `checklist_item_photos` | Фото-подтверждение пункта-экземпляра (instance_item_id→CASCADE индекс, file_id→`files.id` CASCADE **UNIQUE**, captured_at, latitude/longitude double precision nullable — антифрод-метка, position, created_at). Один файл = одна привязка |
+| `ChecklistNotificationRule` | `checklist_notification_rules` | Правило уведомления шаблона (`checklist_notifications`): template_id→`checklist_templates` CASCADE indexed, `anchor` enum `checklist_notification_anchor` (`after_start`/`before_end`), `offset_minutes` int CHECK 1–1440, `recipient` enum `checklist_notification_recipient` (`employee`/`managers`), `position`, created_at/updated_at. UNIQUE `(template_id, anchor, offset_minutes, recipient)` DEFERRABLE INITIALLY DEFERRED; лимит 5 на шаблон — в сервисе |
+| `ChecklistNotificationJob` | `checklist_notification_jobs` | Задание-снимок правила по экземпляру (`checklist_notifications`): organization_id→CASCADE indexed, checklist_instance_id→CASCADE indexed, rule_id nullable→`checklist_notification_rules` SET NULL indexed (`NULL` = правило удалено), снимок `recipient`/`anchor`/`offset_minutes`, `due_at`, `status` enum `checklist_notification_job_status` (`pending`/`sent`/`skipped`, default `pending`), `skip_reason` VARCHAR(32) nullable (`completed`/`shift_finished`/`rule_deleted`/`org_inactive`/`not_member` — только для `employee`/`no_recipients`/`error` — обработка упала с исключением), `processed_at`. Частичные индексы `(due_at) WHERE status='pending'` и UNIQUE `(checklist_instance_id, rule_id) WHERE rule_id IS NOT NULL` |
 | `AuditLog` | `audit_logs` | Append-only журнал чувствительных действий (organization_id NULL→CASCADE, actor_user_id NULL→SET NULL, action, resource_type, resource_id, summary jsonb, ip_address, created_at). Системные авто-действия Celery — `actor_user_id = null`. Индексы `(organization_id, created_at DESC)`, `(actor_user_id)`, `(action)` |
 | `File` | `files` | Чистый реестр блобов в S3 (storage_key UNIQUE, bucket, category enum-строка VARCHAR32, original_filename, content_type по реальному MIME, size_bytes, checksum_sha256 nullable, is_attached, organization_id NULL→CASCADE, owner_user_id→CASCADE, created/updated_at, **purged_at nullable timestamptz** — checklist_photo_retention: момент удаления ОБЪЕКТА из S3 по сроку хранения, `NULL`=объект на месте, строка `files` переживает удаление объекта). Привязка — FK со стороны фичи-потребителя (НЕ полиморфизм). Индексы `category`, `organization_id`, `owner_user_id`, `(is_attached, created_at)` (очистка сирот), частичный `ix_files_retention_candidates(category, created_at) WHERE purged_at IS NULL AND is_attached=true` (кандидаты `purge_expired_files` — **storage_housekeeping** расширил задачу с одного правила `checklist_photo` до трёх: `checklist_photo`/`shift_geo_photo`/`deleted_organization`, схема `files` не менялась). Enum `FileCategory`: checklist_photo/knowledge_base/avatar/**shift_geo_photo**/other (колонка — обычный VARCHAR(32) без CHECK, новая категория миграции не требует) |
 | `KnowledgeNode` | `knowledge_nodes` | Узел дерева базы знаний (org_id→CASCADE, parent_id self-ref nullable→CASCADE — бесконечная вложенность, kind section/page VARCHAR16, title, icon nullable, position int, all_members bool — тумблер «видно всем», content jsonb nullable — блоки только для page, schema_version smallint=1, created_by→users SET NULL, created/updated_at). Индексы `(organization_id)`, `(parent_id)`, `(organization_id, parent_id, position)`. Только организационный режим |
 | `KnowledgeNodeAccess` | `knowledge_node_access` | ACL-правило на узле (node_id→CASCADE, subject_type role/member VARCHAR16, role_id nullable→organization_roles CASCADE, member_user_id nullable→users CASCADE, effect allow/deny VARCHAR8, created_at). CHECK целостности субъекта; частичные UNIQUE `(node_id, role_id) WHERE role` и `(node_id, member_user_id) WHERE member`; индекс `(node_id)` |
 | `KnowledgeNodeFile` | `knowledge_node_files` | Реестр привязок файла к странице (node_id→CASCADE, file_id→`files.id` CASCADE **UNIQUE**, created_at, PK(node_id,file_id)). «FK от потребителя» как `checklist_item_photos`: пока строка есть — файл `is_attached=true`. `UNIQUE(file_id)` ⇒ один файл = одна страница |
-| `Notification` | `notifications` | Внутриапповое уведомление пользователя, pull-модель без OS/web-push (user_id→`users` CASCADE, organization_id nullable→CASCADE — контекст события, type VARCHAR(48) без CHECK-ограничения — новый тип будущей фичи не требует миграции схемы, title, body nullable, payload jsonb nullable, is_read bool default false, read_at nullable, created_at). Индексы `(user_id, created_at DESC)` (лента), `(user_id, is_read)` (счётчик/фильтр unread). Получатель — `User`, не `OrganizationMember` — работает и для сотрудника в организации, и для персонального режима. Единственный текущий producer — `employee_tests` (`type=test_assigned`) |
+| `Notification` | `notifications` | Внутриапповое уведомление пользователя, pull-модель без OS/web-push (user_id→`users` CASCADE, organization_id nullable→CASCADE — контекст события, type VARCHAR(48) без CHECK-ограничения — новый тип будущей фичи не требует миграции схемы, title, body nullable, payload jsonb nullable, is_read bool default false, read_at nullable, created_at). Индексы `(user_id, created_at DESC)` (лента), `(user_id, is_read)` (счётчик/фильтр unread). Получатель — `User`, не `OrganizationMember` — работает и для сотрудника в организации, и для персонального режима. Producers: `employee_tests` (`test_assigned`), ручные смены/начисления, тарифы, `checklist_notifications` (`checklist_reminder`/`checklist_overdue`/`checklist_incomplete`) |
 | `TestTemplate` | `test_templates` | Шаблон теста сотрудников (org_id→CASCADE, title, description nullable, pass_threshold_percent int default 70 (0–100), max_attempts int default 1 (≥1), reveal_answers bool default true, shuffle_questions bool default false — подсказка клиенту, is_deleted bool default false + deleted_at/deleted_by_user_id — не назначается/не проходится, soft-delete, `unified_soft_delete`). `question_count`/`total_points` — вычисляемые в ответах, не колонки (employee_tests) |
 | `TestQuestion` | `test_questions` | Вопрос шаблона (template_id→`test_templates` CASCADE, text, type `single_choice`/`multiple_choice` VARCHAR(32) `native_enum=False`, points int default 1 (≥1), position) |
 | `TestQuestionOption` | `test_question_options` | Вариант ответа вопроса (question_id→`test_questions` CASCADE, text VARCHAR(500), is_correct bool default false, position) |
@@ -485,7 +617,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | PUT | `/api/v1/organizations/{id}/locations/{loc_id}/checklist-templates` | Задать чек-листы точки (PUT, замена; та же таблица связей, что и `.../locations` выше) | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-locations/nearby` | Точки организации в радиусе координат (`shift_start_location_choice`, `?latitude=&longitude=`), сортировка по расстоянию + `nearest_outside` | Bearer (org_member) |
 | GET | `/api/v1/organizations/{id}/settings` | Настройки организации | Bearer (owner) |
-| PATCH | `/api/v1/organizations/{id}/settings` | Обновить настройки | Bearer (owner) |
+| PATCH | `/api/v1/organizations/{id}/settings` | Обновить настройки (в т.ч. `checklist_incomplete_notify`); явный `null` в поле с NOT NULL колонкой → `422 VALIDATION_ERROR` (`NOT_NULL_SETTINGS_FIELDS`), у `max_pause_minutes`/`max_pauses_per_shift` `null` — «без ограничений» | Bearer (owner) |
 | POST | `/api/v1/organizations/{id}/work-schedules` | Создать график работы | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-schedules` | Список графиков (+ role_ids/work_location_ids, опц. `include_paused`) | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-schedules/{schedule_id}` | Детали графика | Bearer (owner/admin) |
@@ -523,10 +655,10 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | PATCH | `/api/v1/organizations/{id}/roles/{role_id}` | Переименовать | Bearer (owner/admin) |
 | DELETE | `/api/v1/organizations/{id}/roles/{role_id}` | Удалить (SET NULL у members) | Bearer (owner/admin) |
 | PATCH | `/api/v1/organizations/{id}/members/{user_id}/custom-role` | Назначить/снять кастомную роль | Bearer (owner/admin) |
-| POST | `/api/v1/organizations/{id}/checklist-templates` | Создать шаблон | Bearer (owner/admin) |
-| GET | `/api/v1/organizations/{id}/checklist-templates` | Список шаблонов (опц. `include_deleted`) | Bearer (owner/admin) |
-| GET | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}` | Детали с пунктами | Bearer (owner/admin) |
-| PATCH | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}` | Обновить шаблон | Bearer (owner/admin) |
+| POST | `/api/v1/organizations/{id}/checklist-templates` | Создать шаблон (опц. `notification_rules`, до 5) | Bearer (owner/admin) |
+| GET | `/api/v1/organizations/{id}/checklist-templates` | Список шаблонов (опц. `include_deleted`); у каждого элемента — полный `notification_rules` | Bearer (owner/admin) |
+| GET | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}` | Детали с пунктами, `schedule_ids`, `notification_rules` | Bearer (owner/admin) |
+| PATCH | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}` | Обновить шаблон; `notification_rules` — полный желаемый список (по `id` — на месте, без `id` — новое, отсутствующие удаляются; не передано — не трогается) | Bearer (owner/admin) |
 | DELETE | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}` | Удалить (soft-delete; было «архивировать» до `unified_soft_delete`) | Bearer (owner/admin) |
 | POST | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}/restore` | Восстановить удалённый шаблон (409 если не удалён) | Bearer (owner/admin) |
 | POST | `/api/v1/organizations/{id}/checklist-templates/{tpl_id}/items` | Добавить пункт | Bearer (owner/admin) |
@@ -582,7 +714,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | DELETE | `/api/v1/organizations/{org_id}/knowledge/nodes/{node_id}` | Удалить узел и поддерево; файлы поддерева — из S3/files до каскада | Bearer (owner/admin/super_admin) |
 | GET | `/api/v1/organizations/{org_id}/knowledge/nodes/{node_id}/access` | Собственные ACL-правила узла + all_members | Bearer (owner/admin/super_admin) |
 | PUT | `/api/v1/organizations/{org_id}/knowledge/nodes/{node_id}/access` | Bulk-замена набора правил + all_members (атомарно) | Bearer (owner/admin/super_admin) |
-| GET | `/api/v1/notifications` | Лента уведомлений (`created_at DESC`, опц. `unread=true`) | Bearer |
+| GET | `/api/v1/notifications` | Лента уведомлений (`created_at DESC`, опц. `unread=true`); элемент — `{id, type, title, body, organization_id, payload, is_read, created_at}` (`organization_id` — с `checklist_notifications`) | Bearer |
 | GET | `/api/v1/notifications/unread-count` | Счётчик непрочитанных (для бейджа колокольчика) | Bearer |
 | POST | `/api/v1/notifications/{id}/read` | Пометить прочитанным (идемпотентно) | Bearer |
 | POST | `/api/v1/notifications/read-all` | Пометить все прочитанными (только свои непрочитанные) | Bearer |
@@ -782,7 +914,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 
 > **Личные настройки (`table_column_settings`).** Хранилище непрозрачных JSON-значений по строковому ключу за пользователем (`user_preferences`): сервер не знает, что такое «таблица» и «столбец», — админка кладёт туда раскладку столбцов (`admin.table.<resource>`), позже может писать и мобилка (`mobile.*`; пространство имён — соглашение клиентов, сервер его не проверяет). Ключ — `^[a-z0-9][a-z0-9._-]{0,119}$` (валидация `Path(pattern=...)`), значение — только JSON-объект (`PreferenceUpdate.value: dict`), не больше 8192 байт в компактной сериализации UTF-8 (`json.dumps(..., ensure_ascii=False, separators=(",", ":"), allow_nan=False)`, `schemas/user_preference.serialized_size`); вложенность не больше 32 уровней (сам `value` — уровень 1, каждый объект/массив +1) — без ограничения значение глубже ~255 уровней сохранялось, но не сериализовалось pydantic-core в ответ и ломало все последующие `GET` пользователя; нулевой символ `\u0000` запрещён в строках и ключах на любой глубине (PostgreSQL JSONB его отвергает; проверяется символ в распарсенных строках, литерал «обратный слэш + u0000» допустим) — обе проверки делает `check_structure` итеративным обходом со стеком и ранним выходом до `json.dumps`; `NaN`/`Infinity` (их пропускает парсер тела) и одиночные суррогаты отклоняются как «некорректный JSON»; нарушения — стандартный `422 VALIDATION_ERROR` с `validation[].field` = `path.key` / `body.value` / `query.prefix`. `PUT` — атомарный upsert `INSERT ... ON CONFLICT (user_id, key) DO UPDATE` (параллельные записи одного ключа без ошибок, побеждает последняя); перед ним одним запросом считаются `count(*)` и наличие ключа — лимит 200 ключей проверяется только при создании нового (`409 PREFERENCES_LIMIT_REACHED`), перезапись проходит всегда; гонка двух созданий на границе лимита сознательно не закрывается (лимит мягкий). Фильтр `GET ?prefix=` — через `starts_with()`, а не `LIKE`: `_` входит в алфавит ключа. `DELETE` идемпотентен (`{deleted: 0|1}`, 200). Доступ — только `authenticated`, изоляция по `user_id` из токена (чужие настройки недоступны и `super_admin`); проверки подписки, прав организации и профилей доступа не применяются — запись работает и в read-only режиме организации. В `audit_logs` не пишется. Миграция `c7d8e9f00014`.
 
-> **Центр уведомлений (`notifications`).** Внутриапповая pull-модель без OS/web-push: клиент сам запрашивает ленту и счётчик, сервер ничего не push-ит. Одна таблица `notifications`, получатель — `User` (не `OrganizationMember`) — работает и для сотрудника в организации, и для персонального режима; `organization_id` — контекст события (`null` для платформенных/персональных). `type` — обычный `VARCHAR(48)` без CHECK-ограничения (не SQLAlchemy `Enum` на колонке) — новый тип уведомления будущей фичи не требует миграции схемы; `NotificationType` (`models/notification.py`) — только типобезопасность вызовов `create_notification` внутри бэка, не источник правды для БД. **Публичного эндпоинта создания нет** — уведомления создаёт исключительно сервисный слой (`create_notification`/`bulk_create_notifications`, без `commit` — транзакцией управляет вызывающий код), поэтому создание уведомления атомарно с бизнес-событием (например, назначением теста). `GET /notifications` — лента `created_at DESC`, опц. `unread=true`; `GET /notifications/unread-count` — для бейджа колокольчика; `POST /notifications/{id}/read` — идемпотентно (повторный вызов на уже прочитанном не двигает `read_at`, 200); `POST /notifications/read-all` — массово, только свои непрочитанные. Изоляция по `user_id` на каждом эндпоинте — чужое уведомление недоступно (`404 NOTIFICATION_NOT_FOUND`, существование не раскрывается). Единственный текущий производитель событий — `employee_tests` (`type=test_assigned` при назначении теста). Миграция `6686fd74797c`.
+> **Центр уведомлений (`notifications`).** Внутриапповая pull-модель без OS/web-push: клиент сам запрашивает ленту и счётчик, сервер ничего не push-ит. Одна таблица `notifications`, получатель — `User` (не `OrganizationMember`) — работает и для сотрудника в организации, и для персонального режима; `organization_id` — контекст события (`null` для платформенных/персональных); в ответе `NotificationOut` отдаётся с `checklist_notifications`. `type` — обычный `VARCHAR(48)` без CHECK-ограничения (не SQLAlchemy `Enum` на колонке) — новый тип уведомления будущей фичи не требует миграции схемы; `NotificationType` (`models/notification.py`) — только типобезопасность вызовов `create_notification` внутри бэка, не источник правды для БД. **Публичного эндпоинта создания нет** — уведомления создаёт исключительно сервисный слой (`create_notification`/`bulk_create_notifications`, без `commit` — транзакцией управляет вызывающий код), поэтому создание уведомления атомарно с бизнес-событием (например, назначением теста). `GET /notifications` — лента `created_at DESC`, опц. `unread=true`; `GET /notifications/unread-count` — для бейджа колокольчика; `POST /notifications/{id}/read` — идемпотентно (повторный вызов на уже прочитанном не двигает `read_at`, 200); `POST /notifications/read-all` — массово, только свои непрочитанные. Изоляция по `user_id` на каждом эндпоинте — чужое уведомление недоступно (`404 NOTIFICATION_NOT_FOUND`, существование не раскрывается). Единственный текущий производитель событий — `employee_tests` (`type=test_assigned` при назначении теста). Миграция `6686fd74797c`.
 
 > **Тестирование сотрудников (`employee_tests`).** Паттерн «шаблон → снимок», как у чек-листов: админ/owner создаёт **шаблон** теста (вопросы `single_choice`/`multiple_choice` с вариантами и баллами) и **назначает** его сотрудникам; при старте попытки вопросы/варианты **снимаются в снапшот** (`test_attempt_questions`/`test_attempt_options`) — правка/архивация шаблона после старта попытки не искажает уже сданный результат. Инварианты шаблона (`services/employee_test.validate_template_payload`, единый код `422 TEST_TEMPLATE_INVALID`): ≥1 вопрос, у каждого ≥2 варианта, `single_choice` — ровно один верный, `multiple_choice` — минимум один, `points≥1`, `0≤pass_threshold_percent≤100`, `max_attempts≥1`; та же функция используется в `POST .../test-templates`, `PATCH .../test-templates/{id}` (если передан `questions`) и `POST .../test-templates/validate` (сухая проверка для кнопки «Проверить JSON» в админке, ничего не пишет). **Назначение** (`test_assignments`) — upsert по `UNIQUE(template_id, member_id)`: повторное назначение обновляет только `due_at`, не сбрасывает результаты; для КАЖДОГО нового назначения создаётся уведомление `test_assigned` через `services/notification.bulk_create_notifications` в той же транзакции (`session.flush()` до создания уведомлений — нужен `id` назначения в `payload`). **Прохождение** (`org_member`, сам про себя): старт попытки (`POST .../attempts`) гейтится тремя guard'ами — шаблон не удалён (`400 TEST_TEMPLATE_DELETED`, было `TEST_TEMPLATE_ARCHIVED` до `unified_soft_delete`), не `passed=true` (`409 TEST_ALREADY_PASSED`), `attempts_used < max_attempts` (`409 TEST_ATTEMPTS_EXHAUSTED`); повторный вызов при уже открытой `in_progress` попытке возвращает её же (не плодит дубли), конкурентный старт дополнительно сериализован `SELECT ... FOR UPDATE` на строку назначения. **Грейдинг** (`submit_attempt`/`compute_awarded`) — all-or-nothing: полные баллы вопроса только если множество выбранных вариантов == множеству верных, иначе 0; `percent=round(score/max_score*100)`, `passed` сравнивается со **снимком** `pass_threshold_percent` попытки, не с живым значением шаблона (ADR-003 — колонка `test_attempts.pass_threshold_percent`, отсутствующая в исходной таблице `backend.md`, добавлена по явному текстовому требованию того же документа). После submit денормализуется `test_assignments`: `attempts_used+=1`, `best_percent=max(...)`, `passed` sticky (раз `true` — остаётся), `status` — `passed`/`failed` (если попытки исчерпаны)/`in_progress`. **Реестр для админки** (`GET .../test-templates/{id}/assignments`, `GET .../test-assignments`) отдаёт `TestAssignmentOut` с денормализованными `attempts_used`/`best_percent`/`passed`/`last_attempt_at` + **`last_attempt_id`** (additive nullable — id последней **сданной** попытки; `services/employee_test.get_latest_submitted_attempt_ids`, `DISTINCT ON` тем же паттерном, что `services/overtime.get_latest_overtime_for_shifts`): без этого поля реестр не мог открыть разбор попытки (`GET .../test-attempts/{id}`) — пробел обнаружен на ревью admin-трека (`docs/tasks/employee_tests/STATUS.md`) и закрыт контракт-фиксом аналитика до релиза бэка. Снятие назначения (`DELETE .../test-assignments/{id}`, `test_assignment_unassign`) — безвозвратное: работает при любом `status`/`attempts_used` (ограничение `409 TEST_ASSIGNMENT_HAS_ATTEMPTS` снято решением владельца — история сдач сознательно не сохраняется), попытки и их снимки уходят каскадом (FK `ON DELETE CASCADE`), в той же транзакции удаляется уведомление `test_assigned` этого назначения (иначе тап по нему у сотрудника вёл в `404`); повторный снятие уже удалённого → `404 TEST_ASSIGNMENT_NOT_FOUND`. Soft-delete шаблона также прячет его назначения из обоих реестров: `GET /my/test-assignments`(`/{id}`) фильтрует `TestTemplate.is_deleted IS FALSE` (в т.ч. в `total`; деталь удалённого → `404 TEST_ASSIGNMENT_NOT_FOUND`), `GET .../test-assignments` (админ) — тот же фильтр по умолчанию с обходом через `include_deleted=true`; `GET .../test-templates/{id}/assignments` (шаблон выбран явно) фильтр не применяет. `restore_template` возвращает назначения в оба реестра без отдельной логики. Персональный режим (`organization_id=null`) тестов не касается — только организационные. Миграция `9632b96364fd` (зависит от `notifications` — назначение создаёт уведомление в той же транзакции).
 
@@ -810,7 +942,8 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | `services/work_location.py` | CRUD рабочих точек |
 | `services/organization_settings.py` | CRUD настроек организации; **work_schedules:** `_count_active_schedules`, валидация `require_schedule=true` без графиков → `SCHEDULE_REQUIRED_NO_SCHEDULES`, `get_late_tolerance_minutes_map` (батч для персональной истории смен) |
 | `services/organization_role.py` | Кастомные роли организации и их назначение members (`RoleError`) |
-| `services/checklist_template.py` | Шаблоны чек-листов, пункты (+`photo_requirement`/`photo_source`), reorder, архивация (`ChecklistError`) |
+| `services/checklist_template.py` | Шаблоны чек-листов, пункты (+`photo_requirement`/`photo_source`), reorder, архивация (`ChecklistError`); **checklist_notifications:** `NotificationRuleSpec`, `_replace_notification_rules` (полная замена с обновлением на месте по `id`), `get_notification_rules_for_templates` (batch для ответов и планирования) |
+| `services/checklist_notification.py` | **checklist_notifications:** `compute_due_at`/`schedule_jobs_for_instances` (R1, async), sync-ядро `dispatch_due_jobs` (R2), `notify_shift_checklists_incomplete` (R3), `manager_user_ids` (R4), тексты `reminder_text`/`overdue_text`/`incomplete_text`; async-путь вызывает sync-ядро через `run_sync` |
 | `services/checklist_assignment.py` | Назначение шаблонов ролям, личные overrides (bulk PUT), вычисление эффективных шаблонов (`_compute_effective` — role/location/schedule-ограничения как AND, personal_add − personal_remove; фильтр по графику применяется при старте смены) |
 | `services/checklist_location.py` | Привязка шаблонов к точкам (`checklist_template_locations`): симметричные `set_template_locations`/`set_location_templates`, `get_location_only_template_ids` (новый канал назначения), `matches_location`/`get_location_ids_for_templates` (переиспользуются assignment/instance) |
 | `services/checklist_schedule.py` | Полная замена привязок шаблона к активным графикам (`set_template_schedules`), batch-чтение `schedule_ids` и проверка принадлежности организации |
@@ -884,7 +1017,8 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 |------|--------|------------|
 | `tasks/shifts.py` | `auto_finish_stale_shifts` — org-смены с просроченным `scheduled_end_at` по графику (work_schedules, R4; персональные смены больше НЕ авто-завершаются), `finished_at=scheduled_end_at`, `finish_reason=auto_schedule` (+ аудит `shift.auto_finish`, actor=null) | Каждые 60 сек |
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
-| `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required` | Каждые 60 сек |
+| `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
+| `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
 | `tasks/cleanup.py` | `purge_expired_files` — **storage_housekeeping** (заменяет `purge_expired_checklist_photos`): удаляет ОБЪЕКТ S3 (не строку) по трём правилам ПО ОЧЕРЕДИ, каждое со своим счётчиком в логе `files_purged` — `checklist_photo` (`created_at < now − CHECKLIST_PHOTO_RETENTION_DAYS`), `shift_geo_photo` (`created_at < now − SHIFT_GEO_PHOTO_RETENTION_DAYS`, фото старта смены без геопроверки — лицо сотрудника), `deleted_organization` (любая категория, `organization_id` организации с `is_deleted=true AND deleted_at < now − DELETED_ORG_FILE_RETENTION_DAYS`); общий инвариант кандидатов — `is_attached=true AND purged_at IS NULL`. Файл, подходящий под несколько правил, обрабатывается первым же (повторно не выбирается — `purged_at` уже стоит). Каждое правило — свой батч-цикл (до 20×500, `FOR UPDATE SKIP LOCKED`, commit после батча); `retention_days<=0` пропускает правило целиком; `StorageError` в батче останавливает ТОЛЬКО своё правило, остальные продолжают в этом же запуске | Ежедневно 02:00 UTC |
@@ -895,6 +1029,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 - Redis 7 — брокер Celery + хранилище rate-limit (slowapi) и счётчиков lockout
 - Celery worker с встроенным Beat (один контейнер); включены task-события (`task_track_started`/`*_send_*_event`) для мониторинга (Flower в проде), `acks_late`, сигнал `task_failure` → structlog (+ Sentry через CeleryIntegration)
 - Синхронные DB-сессии для задач (`sync_session_factory` в `database.py`)
+- Исключение из правила «сервис принимает `AsyncSession`»: `services/checklist_notification.py` (R2–R4) написан на sync `Session` — его вызывают Beat-задачи напрямую, а async-путь (`finalize_shift_checklists`) через `AsyncSession.run_sync` в той же транзакции; async там только планирование R1 (`schedule_jobs_for_instances`)
 
 ---
 

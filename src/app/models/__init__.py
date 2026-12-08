@@ -17,6 +17,13 @@ from src.app.models.checklist import (
     PhotoRequirement,
     PhotoSource,
 )
+from src.app.models.checklist_notification import (
+    ChecklistNotificationAnchor,
+    ChecklistNotificationJob,
+    ChecklistNotificationJobStatus,
+    ChecklistNotificationRecipient,
+    ChecklistNotificationRule,
+)
 from src.app.models.employee_test import (
     TestAssignment,
     TestAssignmentStatus,
@@ -85,6 +92,11 @@ __all__ = [
     "ChecklistInstanceStatus",
     "ChecklistItemPhoto",
     "ChecklistMemberOverride",
+    "ChecklistNotificationAnchor",
+    "ChecklistNotificationJob",
+    "ChecklistNotificationJobStatus",
+    "ChecklistNotificationRecipient",
+    "ChecklistNotificationRule",
     "ChecklistRoleAssignment",
     "ChecklistTemplate",
     "ChecklistTemplateItem",

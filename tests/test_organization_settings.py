@@ -2,6 +2,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
@@ -9,6 +10,10 @@ from src.app.models.organization import MemberRole, Organization, OrganizationMe
 from src.app.models.organization_settings import OrganizationSettings
 from src.app.models.user import User
 from src.app.models.work_location import WorkLocation
+from src.app.schemas.organization_settings import (
+    NOT_NULL_SETTINGS_FIELDS,
+    OrganizationSettingsUpdate,
+)
 
 
 @pytest.fixture
@@ -118,6 +123,64 @@ class TestGetSettings:
 
 
 class TestUpdateSettings:
+    @pytest.mark.parametrize(
+        ("field", "default"),
+        [("checklist_incomplete_notify", True), ("geo_check_enabled", False)],
+    )
+    async def test_explicit_null_for_not_null_field_rejected(
+        self,
+        client: AsyncClient,
+        auth_headers: dict,
+        organization: Organization,
+        db_session: AsyncSession,
+        field: str,
+        default: bool,
+    ):
+        """Явный null в поле с NOT NULL колонкой — 422 в конверте, а не 500
+        IntegrityError; значение в БД не меняется."""
+        org_id = organization.id  # после expire_all атрибут — ленивая загрузка вне greenlet
+        resp = await client.patch(
+            f"/api/v1/organizations/{org_id}/settings",
+            headers=auth_headers,
+            json={field: None},
+        )
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["data"] is None
+        assert body["error"]["code"] == "VALIDATION_ERROR"
+        assert [item["field"] for item in body["error"]["validation"]] == [f"body.{field}"]
+
+        db_session.expire_all()
+        settings = (
+            await db_session.execute(
+                select(OrganizationSettings).where(OrganizationSettings.organization_id == org_id)
+            )
+        ).scalar_one()
+        assert getattr(settings, field) is default
+
+    async def test_explicit_null_resets_nullable_limit(
+        self,
+        client: AsyncClient,
+        auth_headers: dict,
+        organization: Organization,
+    ):
+        """У лимитов пауз null — «без ограничений», явный null по-прежнему сбрасывает."""
+        url = f"/api/v1/organizations/{organization.id}/settings"
+        resp = await client.patch(url, headers=auth_headers, json={"max_pause_minutes": 30})
+        assert resp.json()["data"]["max_pause_minutes"] == 30
+        resp = await client.patch(url, headers=auth_headers, json={"max_pause_minutes": None})
+        assert resp.status_code == 200
+        assert resp.json()["data"]["max_pause_minutes"] is None
+
+    def test_not_null_fields_match_model(self):
+        """Список полей, где null запрещён, совпадает с NOT NULL колонками модели:
+        новое поле настроек не пропустит null в базу незаметно."""
+        columns = OrganizationSettings.__table__.columns
+        expected = {
+            name for name in OrganizationSettingsUpdate.model_fields if not columns[name].nullable
+        }
+        assert set(NOT_NULL_SETTINGS_FIELDS) == expected
+
     async def test_owner_can_update(
         self,
         client: AsyncClient,

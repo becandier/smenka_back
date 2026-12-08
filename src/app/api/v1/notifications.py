@@ -22,6 +22,9 @@ def _notification_to_response(notification: Notification) -> NotificationOut:
         type=notification.type,
         title=notification.title,
         body=notification.body,
+        organization_id=(
+            str(notification.organization_id) if notification.organization_id is not None else None
+        ),
         payload=notification.payload,
         is_read=notification.is_read,
         created_at=notification.created_at,

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
 from src.app.models.notification import Notification
+from src.app.models.organization import Organization
 from src.app.models.user import User
 
 
@@ -51,9 +52,11 @@ async def _make_notification(
     body: str | None = None,
     payload: dict[str, Any] | None = None,
     is_read: bool = False,
+    organization_id: uuid.UUID | None = None,
 ) -> Notification:
     n = Notification(
         user_id=user_id,
+        organization_id=organization_id,
         type=type_,
         title=title,
         body=body,
@@ -133,6 +136,22 @@ class TestListNotifications:
         assert item["body"] == "Пройдите тест"
         assert item["payload"] == payload
         assert item["is_read"] is False
+
+    async def test_organization_id_in_item(
+        self, client: AsyncClient, auth_headers, verified_user: User, db_session: AsyncSession
+    ):
+        """checklist_notifications (дополнение): `organization_id` верхнего уровня —
+        админке нужен контекст и для типов, у которых его нет в payload."""
+        org = Organization(name="Кофейня", owner_id=verified_user.id)
+        db_session.add(org)
+        await db_session.flush()
+        await _make_notification(
+            db_session, verified_user.id, type_="shift_manual_changed", organization_id=org.id
+        )
+        await _make_notification(db_session, verified_user.id, title="Платформенное")
+        resp = await client.get("/api/v1/notifications", headers=auth_headers)
+        items = _data(resp)["items"]
+        assert [item["organization_id"] for item in items] == [None, str(org.id)]
 
     async def test_requires_auth(self, client: AsyncClient):
         resp = await client.get("/api/v1/notifications")

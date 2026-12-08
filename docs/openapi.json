@@ -1849,7 +1849,7 @@
           "checklist-templates"
         ],
         "summary": "Создать шаблон чек-листа",
-        "description": "Создаёт шаблон чек-листа. Доступно владельцу и админам.",
+        "description": "Создаёт шаблон чек-листа. Необязательное `notification_rules` — правила уведомлений (до 5). Доступно владельцу и админам.",
         "operationId": "create_template_api_v1_organizations__org_id__checklist_templates_post",
         "security": [
           {
@@ -2024,7 +2024,7 @@
           "checklist-templates"
         ],
         "summary": "Обновить шаблон",
-        "description": "Обновляет поля шаблона (передавайте только изменяемые). Доступно владельцу и админам.",
+        "description": "Обновляет поля шаблона (передавайте только изменяемые). `notification_rules`, если передано, — полный желаемый список правил уведомлений: элемент с `id` обновляет правило на месте, без `id` — создаёт, отсутствующие удаляются. Доступно владельцу и админам.",
         "operationId": "update_template_api_v1_organizations__org_id__checklist_templates__template_id__patch",
         "security": [
           {
@@ -3932,6 +3932,18 @@
             ],
             "title": "Checklist Grace Minutes",
             "description": "Окно дозаполнения чек-листа после закрытия смены в минутах (0–240); 0 — дозаполнение запрещено"
+          },
+          "checklist_incomplete_notify": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checklist Incomplete Notify",
+            "description": "Уведомлять руководителей, когда смена закрыта с невыполненным обязательным чек-листом"
           }
         },
         "type": "object",
@@ -4216,6 +4228,14 @@
             "title": "Is Required",
             "description": "Обязательный шаблон (влияет на incomplete-статус при завершении смены)",
             "default": false
+          },
+          "notification_rules": {
+            "items": {
+              "$ref": "#/components/schemas/ChecklistNotificationRuleInput"
+            },
+            "type": "array",
+            "title": "Notification Rules",
+            "description": "Правила уведомлений (до 5). Порядок в массиве = position"
           }
         },
         "type": "object",
@@ -4312,6 +4332,21 @@
               }
             ],
             "title": "Is Required"
+          },
+          "notification_rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ChecklistNotificationRuleInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notification Rules",
+            "description": "Полный желаемый список правил уведомлений (до 5): элемент с id обновляет правило на месте, без id — создаёт, отсутствующие в списке удаляются. Порядок в массиве = position. Не передано (или null) — правила не меняются"
           }
         },
         "type": "object",
@@ -6026,6 +6061,63 @@
         ],
         "title": "GeoFallbackReason",
         "description": "Машинный код гео-ошибки клиента при старте смены по фото вместо координат\n(shift_geo_photo_fallback).\n\nЗначения — контракт с мобилкой (UPPER_SNAKE, как коды ошибок API), поэтому\nимена членов совпадают со значениями: в БД (VARCHAR(40)) хранится ровно тот\nкод, который прислал клиент. Набор фиксирован — произвольную строку сюда\nкласть нельзя."
+      },
+      "ChecklistNotificationRuleInput": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id",
+            "description": "UUID существующего правила шаблона; без id — создаётся новое"
+          },
+          "anchor": {
+            "$ref": "#/components/schemas/ChecklistNotificationAnchor",
+            "description": "after_start — после начала смены, before_end — до конца графика"
+          },
+          "offset_minutes": {
+            "type": "integer",
+            "maximum": 1440.0,
+            "minimum": 1.0,
+            "title": "Offset Minutes",
+            "description": "Смещение в минутах (1–1440)"
+          },
+          "recipient": {
+            "$ref": "#/components/schemas/ChecklistNotificationRecipient",
+            "description": "employee — сотрудник смены, managers — руководители"
+          }
+        },
+        "type": "object",
+        "required": [
+          "anchor",
+          "offset_minutes",
+          "recipient"
+        ],
+        "title": "ChecklistNotificationRuleInput",
+        "description": "Элемент `notification_rules` в POST/PATCH шаблона (checklist_notifications).\n\n`id` — существующее правило ЭТОГО шаблона (обновление на месте); без `id` —\nновое правило. `position` вычисляется из индекса в массиве и не передаётся."
+      },
+      "ChecklistNotificationAnchor": {
+        "type": "string",
+        "enum": [
+          "after_start",
+          "before_end"
+        ],
+        "title": "ChecklistNotificationAnchor",
+        "description": "От чего отсчитывать `offset_minutes`."
+      },
+      "ChecklistNotificationRecipient": {
+        "type": "string",
+        "enum": [
+          "employee",
+          "managers"
+        ],
+        "title": "ChecklistNotificationRecipient"
       }
     },
     "securitySchemes": {

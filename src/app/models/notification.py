@@ -25,6 +25,10 @@ class NotificationType(enum.StrEnum):
     payroll_adjustment_changed = "payroll_adjustment_changed"
     subscription_expiring = "subscription_expiring"
     subscription_suspended = "subscription_suspended"
+    # checklist_notifications
+    checklist_reminder = "checklist_reminder"  # сотруднику: чек-лист не заполнен
+    checklist_overdue = "checklist_overdue"  # руководителям: сотрудник не выполнил
+    checklist_incomplete = "checklist_incomplete"  # руководителям: смена закрыта
 
 
 class Notification(Base):

@@ -9,6 +9,12 @@ class NotificationOut(BaseModel):
     type: str = Field(description="Строковый тип события, напр. test_assigned")
     title: str
     body: str | None = None
+    organization_id: str | None = Field(
+        default=None,
+        description=(
+            "Организация — контекст события; null для платформенных и персональных уведомлений"
+        ),
+    )
     payload: dict[str, Any] | None = Field(
         default=None,
         description="Машинные данные для перехода клиента (структура зависит от type)",

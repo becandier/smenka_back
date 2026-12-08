@@ -6,6 +6,26 @@
 
 ---
 
+## Фича — Уведомления по чек-листам (`checklist_notifications`) `[~]`
+ТЗ: `../../docs/tasks/checklist_notifications/backend.md`  STATUS: `../../docs/tasks/checklist_notifications/STATUS.md`
+- [x] Таблицы `checklist_notification_rules` (CHECK 1–1440, UNIQUE deferrable) и `checklist_notification_jobs` (частичный индекс pending по `due_at`, частичный UNIQUE instance+rule), enum-типы, `organization_settings.checklist_incomplete_notify`; миграция `e1f2a3b4c5d6` (аддитивная, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым таблицам без расхождений)
+- [x] `notification_rules` в POST/PATCH/GET шаблона (в списке — полный список правил), PATCH — полный желаемый список; коды `CHECKLIST_NOTIFICATION_RULES_LIMIT`/`CHECKLIST_NOTIFICATION_RULE_DUPLICATE` (422), `CHECKLIST_NOTIFICATION_RULE_NOT_FOUND` (404)
+- [x] R1: задания-снимки на старте орг-смены (`after_start` от `max(план, факт)`, `before_end` только по графику)
+- [x] R2: Beat `dispatch_checklist_notifications` (60 с, пачки 500, `FOR UPDATE SKIP LOCKED`), `checklist_reminder`/`checklist_overdue`, причины пропуска
+- [x] R3: `checklist_incomplete` руководителям в обоих путях финализации, однократно (`UPDATE ... RETURNING`); R4: owner + admin + профиль с `checklist_instances` ≥ view, без пользователя смены; одна sync-реализация, async через `run_sync`
+- [x] Дополнение аналитика (по итогам admin-трека): `organization_id` в `NotificationOut` (лента и `POST /notifications/{id}/read`), тест в `tests/test_notifications.py`
+- [x] Правка по перекрёстному ревью: явный `null` в NOT NULL полях `PATCH .../settings` → `422 VALIDATION_ERROR` вместо 500 (было и до фичи для всех булевых/целых полей); тесты в `tests/test_organization_settings.py`
+- [x] Решение аналитика: изоляция сбоев рассылки — каждое задание в своём SAVEPOINT, упавшее → `skipped/error` (не удалась пометка — остаётся `pending`), остальные задания пачки отрабатываются
+- [x] Решения аналитика по независимому ревью:
+  - R3 изолирован SAVEPOINT во всех путях (`notify_shift_checklists_incomplete_safely`);
+  - `lock_timeout = '5s'` и индекс `organization_id` в миграции;
+  - пачка рассылки 64, а за запуск 50 пачек;
+  - пропуск `not_member` для напоминания сотруднику;
+  - известные ограничения записаны в ARCHITECTURE.
+- [x] Тесты `tests/test_checklist_notification_rules.py`, `tests/test_checklist_notifications.py`, Celery-обёртки в `tests/test_tasks.py`
+- [x] `docs/openapi.json` — `TemplateCreate`/`TemplateUpdate`/`OrganizationSettingsUpdate`, компонент `ChecklistNotificationRuleInput` и enum-компоненты — точечно
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Персональная смена участника организации только явно (`shift_personal_guard`) `[~]`
 ТЗ: `../../docs/tasks/shift_personal_guard/backend.md`  STATUS: `../../docs/tasks/shift_personal_guard/STATUS.md`
 - [x] `ShiftStartRequest.personal_confirmed: bool = false`; вместе с `organization_id` → `422 VALIDATION_ERROR` (поле `body.personal_confirmed`)

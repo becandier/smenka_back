@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OrganizationSettingsResponse(BaseModel):
@@ -37,8 +37,30 @@ class OrganizationSettingsResponse(BaseModel):
         description="Окно дозаполнения чек-листа после закрытия смены в минутах (0–240); "
         "0 — дозаполнение запрещено (checklist_grace_period)"
     )
+    checklist_incomplete_notify: bool = Field(
+        description="Уведомлять руководителей, когда смена закрыта с невыполненным "
+        "обязательным чек-листом (checklist_notifications)"
+    )
 
     model_config = {"from_attributes": True}
+
+
+# Поля настроек с колонкой NOT NULL: их можно не передавать, но явный `null` —
+# ошибка валидации. Иначе `model_dump(exclude_unset=True)` пропускает `None` в
+# `setattr` и запись падает IntegrityError (500). `max_pause_minutes` и
+# `max_pauses_per_shift` сюда не входят: у них `null` значит «без ограничений».
+# Сверку с моделью держит тест (tests/test_organization_settings.py).
+NOT_NULL_SETTINGS_FIELDS = (
+    "geo_check_enabled",
+    "require_work_location",
+    "auto_finish_by_schedule",
+    "require_schedule",
+    "late_tolerance_minutes",
+    "overtime_request_days",
+    "early_start_minutes",
+    "checklist_grace_minutes",
+    "checklist_incomplete_notify",
+)
 
 
 class OrganizationSettingsUpdate(BaseModel):
@@ -83,3 +105,17 @@ class OrganizationSettingsUpdate(BaseModel):
         description="Окно дозаполнения чек-листа после закрытия смены в минутах (0–240); "
         "0 — дозаполнение запрещено",
     )
+    checklist_incomplete_notify: bool | None = Field(
+        default=None,
+        description="Уведомлять руководителей, когда смена закрыта с невыполненным "
+        "обязательным чек-листом",
+    )
+
+    @field_validator(*NOT_NULL_SETTINGS_FIELDS, mode="before")
+    @classmethod
+    def _reject_explicit_null(cls, value: object) -> object:
+        # Валидатор не вызывается для непереданного поля (default не валидируется),
+        # поэтому отсекает только явный `null` в теле запроса.
+        if value is None:
+            raise ValueError("Значение не может быть null — не передавайте поле, чтобы не менять")
+        return value

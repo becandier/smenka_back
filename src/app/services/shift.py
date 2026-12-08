@@ -420,10 +420,12 @@ async def _auto_finish_stale_for_user(
         if not auto_finish_enabled:
             continue
 
-        has_incomplete = await close_shift_checklists(session, shift.id, shift.organization_id)
+        finish_at = shift.scheduled_end_at
+        has_incomplete = await close_shift_checklists(
+            session, shift.id, shift.organization_id, finished_at=finish_at
+        )
         shift.has_incomplete_required_checklists = has_incomplete
 
-        finish_at = shift.scheduled_end_at
         for pause in shift.pauses:
             if pause.finished_at is None:
                 pause.finished_at = finish_at
@@ -1135,15 +1137,18 @@ async def finish_shift(
     if shift.status == ShiftStatus.finished:
         raise ShiftError("SHIFT_ALREADY_FINISHED", "Смена уже завершена", 400)
 
-    has_incomplete = await close_shift_checklists(session, shift.id, shift.organization_id)
+    finished_at = datetime.now(UTC)
+    has_incomplete = await close_shift_checklists(
+        session, shift.id, shift.organization_id, finished_at=finished_at
+    )
     shift.has_incomplete_required_checklists = has_incomplete
 
     for pause in shift.pauses:
         if pause.finished_at is None:
-            pause.finished_at = datetime.now(UTC)
+            pause.finished_at = finished_at
 
     shift.status = ShiftStatus.finished
-    shift.finished_at = datetime.now(UTC)
+    shift.finished_at = finished_at
     shift.finish_reason = ShiftFinishReason.manual
     await session.flush()
 
