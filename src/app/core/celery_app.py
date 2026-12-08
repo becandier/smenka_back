@@ -1,8 +1,9 @@
 from celery import Celery  # type: ignore[import-untyped]
 from celery.schedules import crontab  # type: ignore[import-untyped]
-from celery.signals import task_failure  # type: ignore[import-untyped]
+from celery.signals import task_failure, worker_init  # type: ignore[import-untyped]
 
 from src.app.core.config import get_settings
+from src.app.core.firebase import log_push_status
 from src.app.core.logging import get_logger
 from src.app.core.sentry import init_sentry
 
@@ -37,6 +38,7 @@ celery_app.conf.update(
         "src.app.tasks.cleanup",
         "src.app.tasks.subscriptions",
         "src.app.tasks.checklist_notifications",
+        "src.app.tasks.push",
     ],
     beat_schedule={
         "auto-finish-stale-shifts": {
@@ -62,6 +64,16 @@ celery_app.conf.update(
             # 60с (checklist_notifications, R2): точность напоминаний — минута;
             # выборка по частичному индексу `(due_at) WHERE status = 'pending'`.
             "schedule": 60.0,
+        },
+        "dispatch-push-notifications": {
+            "task": "dispatch_push_notifications",
+            # 10с (web_push, P1): от коммита уведомления до отправки push — в
+            # пределах ~20 с; выборка по частичному индексу
+            # `(created_at) WHERE push_status = 'pending'`. `expires`: если воркер
+            # занят, накопившиеся тики не выполняются пачкой подряд — один свежий
+            # тик всё равно разберёт всю очередь.
+            "schedule": 10.0,
+            "options": {"expires": 30},
         },
         "cleanup-expired-tokens": {
             "task": "cleanup_expired_tokens",
@@ -112,3 +124,13 @@ def _on_task_failure(
 
 
 task_failure.connect(_on_task_failure)
+
+
+def _on_worker_init(**kwargs: object) -> None:
+    """Старт воркера: один раз предупредить, если push выключен (web_push, P4).
+    Только проверка учётных данных — приложение Firebase создаётся лениво в
+    дочерних процессах, не до fork."""
+    log_push_status("worker")
+
+
+worker_init.connect(_on_worker_init)
