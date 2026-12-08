@@ -6,6 +6,14 @@
 
 ---
 
+## Фича — Персональная смена участника организации только явно (`shift_personal_guard`) `[~]`
+ТЗ: `../../docs/tasks/shift_personal_guard/backend.md`  STATUS: `../../docs/tasks/shift_personal_guard/STATUS.md`
+- [x] `ShiftStartRequest.personal_confirmed: bool = false`; вместе с `organization_id` → `422 VALIDATION_ERROR` (поле `body.personal_confirmed`)
+- [x] `start_shift`: участник неудалённой организации без `organization_id` и без флага → `409 PERSONAL_SHIFT_NOT_CONFIRMED`, до авто-финиша и `SHIFT_ALREADY_ACTIVE`; миграций нет
+- [x] Тесты `tests/test_shift_personal_guard.py`; старые тесты персонального старта участником переведены на `personal_confirmed=true`
+- [x] `docs/openapi.json` — `ShiftStartRequest` (заодно догнан дрейф: `work_location_id`/`work_schedule_id`/`geo_fallback_*`, компонент `GeoFallbackReason`) и описание `POST /shifts/start` — точечно
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Личные настройки пользователя (`table_column_settings`) `[~]`
 ТЗ: `../../docs/tasks/table_column_settings/backend.md`  STATUS: `../../docs/tasks/table_column_settings/STATUS.md`
 - [x] Таблица `user_preferences` (PK `(user_id, key)`, value JSONB, FK users CASCADE); миграция `c7d8e9f00014` (аддитивная, обратима)
