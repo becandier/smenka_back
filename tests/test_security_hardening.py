@@ -6,14 +6,18 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+from sentry_sdk.utils import AnnotatedValue
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
+from src.app.core import sentry as sentry_module
 from src.app.core.config import get_settings
 from src.app.core.database import engine, get_session, sync_engine
 from src.app.core.security import hash_password
@@ -403,3 +407,59 @@ class TestSqlParametersHidden:
         на котором работают задачи Celery."""
         assert engine.sync_engine.hide_parameters is True
         assert sync_engine.hide_parameters is True
+
+
+class TestSentryScrubber:
+    def test_init_passes_recursive_scrubber(self, monkeypatch: pytest.MonkeyPatch):
+        """`init_sentry` передаёт рекурсивный `EventScrubber` с дефолтным списком SDK
+        и ключами параметров SQL и FCM-токена; локальные переменные не отключены."""
+        init = MagicMock()
+        monkeypatch.setattr(sentry_module.sentry_sdk, "init", init)
+        monkeypatch.setattr(settings, "sentry_dsn", "https://public@sentry.invalid/1")
+
+        sentry_module.init_sentry()
+
+        kwargs = init.call_args.kwargs
+        scrubber = kwargs["event_scrubber"]
+        assert isinstance(scrubber, EventScrubber)
+        assert scrubber.recursive is True
+        expected = {k.lower() for k in DEFAULT_DENYLIST} | {"parameters", "params", "push_token"}
+        assert expected <= set(scrubber.denylist)
+        assert kwargs.get("include_local_variables", True) is True
+
+    def test_scrubber_filters_frame_variables_at_any_depth(self):
+        event: dict[str, Any] = {
+            "exception": {
+                "values": [
+                    {
+                        "stacktrace": {
+                            "frames": [
+                                {
+                                    "vars": {
+                                        "parameters": {"token_1": "fcm-token"},
+                                        "params": "('fcm-token',)",
+                                        "token": "fcm-token",
+                                        "kwargs": {"push_token": "fcm-token"},
+                                        "notification_id": "kept",
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }
+
+        sentry_module.build_event_scrubber().scrub_event(event)  # type: ignore[arg-type]
+
+        frame_vars = event["exception"]["values"][0]["stacktrace"]["frames"][0]["vars"]
+        for scrubbed in (
+            frame_vars["parameters"],
+            frame_vars["params"],
+            frame_vars["token"],
+            frame_vars["kwargs"]["push_token"],
+        ):
+            assert isinstance(scrubbed, AnnotatedValue)
+            assert scrubbed.value == "[Filtered]"
+        assert frame_vars["notification_id"] == "kept"
+        assert "fcm-token" not in repr(event)
