@@ -14,6 +14,12 @@
 - [x] API: `GET /push/config`, `POST /push/devices` (upsert, перенос, лимит 10), `DELETE /push/devices/{id}` (`404 PUSH_DEVICE_NOT_FOUND`), `GET /notifications/{id}`, `push_token` в `POST /auth/logout`
 - [x] Тесты `tests/test_push_api.py`, `tests/test_push_dispatch.py` (FCM мокается на `messaging.send_each`, БД реальная)
 - [x] `docs/openapi.json` — пути `/push/*`, `LogoutRequest` и новые компоненты — точечно; `.env.prod.example`, `../docs/ERROR_FORMAT.md`
+- [x] Правки по независимому ревью (2026-12-09):
+  - сетевая ошибка без HTTP-ответа по любому сообщению — сбой всей пачки, Celery-повтор только на HTTP 429/500/503 и под той же advisory-блокировкой;
+  - возврат в `pending` с отметкой времени и паузой 1–5 мин, лог `error` → `warning` → `info` по серии;
+  - OAuth-токен обновляется до пачки;
+  - владелец устройства перепроверяется перед отправкой;
+  - `hide_parameters=True` у обоих SQL-движков.
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
 
 ## Фича — Уведомления по чек-листам (`checklist_notifications`) `[~]`

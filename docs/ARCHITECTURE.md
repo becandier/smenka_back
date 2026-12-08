@@ -1,6 +1,6 @@
 # Архитектура — текущее состояние
 
-Последнее обновление: 2026-12-08 (web_push — push через Firebase Cloud Messaging
+Последнее обновление: 2026-12-09 (web_push — push через Firebase Cloud Messaging
 для всех уведомлений ленты). Новая таблица `push_devices` (FCM registration token'ы
 пользователя, до 10, уникальность по `md5(token)`), колонки
 `notifications.push_status` (`pending|sent|skipped`, `NULL` у строк до фичи) и
@@ -8,7 +8,8 @@
 FCM на все устройства получателя; `retry_push_delivery` — повтор временных ошибок;
 `cleanup_stale_push_devices` (ежедневно 03:30 UTC) удаляет устройства без регистрации
 60 дней. Временные ошибки FCM устройство не удаляют (`failure_count`/`last_error_at` —
-мониторинг). API: `GET /push/config`, `POST /push/devices`, `DELETE /push/devices/{id}`,
+мониторинг); сбой всей пачки (OAuth, сеть) возвращает уведомления в `pending` с паузой
+1–5 мин. SQL-движки — с `hide_parameters=True`. API: `GET /push/config`, `POST /push/devices`, `DELETE /push/devices/{id}`,
 `GET /notifications/{id}`, необязательный `push_token` в `POST /auth/logout`. Код
 `PUSH_DEVICE_NOT_FOUND` (404). Переменные `FIREBASE_CREDENTIALS_B64` (секрет),
 `FIREBASE_WEB_VAPID_KEY`; без ключей push выключен. Зависимость `firebase-admin`
@@ -552,7 +553,9 @@ Beat-задачи ничего не вызывают и не замедляют�
 `pg_try_advisory_xact_lock(hashtextextended('dispatch_push_notifications', 0))` на
 отдельном соединении и, если блокировку держит другой разбор, сразу выходит (лог
 `push_dispatch_already_running`). Медленный FCM не копит параллельные разборы, которые
-заняли бы все слоты `celery worker -B` и задержали бы остальные Beat-задачи.
+заняли бы все слоты `celery worker -B` и задержали бы остальные Beat-задачи. Повтор
+`retry_push_delivery` берёт ту же блокировку; занята — тот же повтор переносится на
+15 с (`RETRY_BUSY_COUNTDOWN`) без траты попытки: push занимает не больше одного слота.
 
 **P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`. Подготовка сообщений —
 чистый Python, без SAVEPOINT: сбой одного уведомления помечает его `skipped` (лог
@@ -585,16 +588,23 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
 помечен устаревшим в пользу `fid`; FID-регистрация вне scope, его `DeprecationWarning`
 фильтр Python по умолчанию не выводит, в pytest он отфильтрован в `pyproject.toml`.
 
-**P7 — ответы FCM** (`classify`). `send_each` пачками до 10 сообщений из целых уведомлений вне транзакции (SDK шлёт пулом
-потоков, поток на сообщение, через `requests`-сессию с пулом в 10 соединений),
-таймаут HTTP 10 с (`httpTimeout`). Затем короткая транзакция по устройствам. Исход
-по устройству за прогон:
+**P7 — ответы FCM** (`classify`). Перед отправкой один `SELECT id, user_id` по
+устройствам пачки (`drop_moved_devices`): устройство, которое после захвата удалено
+или перешло к другому пользователю, отбрасывается. Перед каждой пачкой
+`firebase.ensure_access_token()` обновляет OAuth-токен, если он истёк или истекает
+в ближайшие ~4 мин (таймаут 10 с): сбой OAuth случается до первого сообщения, а не
+в одном из потоков `send_each` после того, как часть пачки ушла. `send_each`
+пачками до 10 сообщений из целых уведомлений вне транзакции (SDK шлёт пулом
+потоков, поток на сообщение; HTTP 500/503 сам повторяет до 4 раз), таймаут HTTP
+10 с (`httpTimeout`). Затем короткая транзакция по устройствам. Исход по
+устройству за прогон:
 - `UNREGISTERED`, `SENDER_ID_MISMATCH`, `INVALID_ARGUMENT` с нарушением поля
   `message.token` (или текстом «registration token») — устройство удаляется;
 - успех — `last_success_at`, `failure_count = 0`;
-- `QUOTA_EXCEEDED`/`RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INTERNAL`, таймаут,
-  `UNKNOWN` — `failure_count += 1` и `last_error_at` **один раз за прогон**, только
-  для мониторинга; успех в том же прогоне побеждает. **Устройство не удаляется
+- HTTP-ответ FCM `QUOTA_EXCEEDED`/`RESOURCE_EXHAUSTED` (429), `UNAVAILABLE` (503),
+  `INTERNAL` (500), прочий `UNKNOWN` с ответом — `failure_count += 1` и
+  `last_error_at` **один раз за прогон**, только для мониторинга; успех в том же
+  прогоне побеждает. **Устройство не удаляется
   никогда:** при опросе раз в 10 с минутный сбой FCM иначе снёс бы устройства всех
   пользователей. Удаление — только по ответам о самом токене (выше) и плановой
   очисткой по `last_seen_at`. Повтор `retry_push_delivery` планируется **на каждое
@@ -607,15 +617,23 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
   `error` `push_auth_failed` на прогон, без повторов и без счётчика;
 - прочий `INVALID_ARGUMENT` и иные ошибки — `warning` `push_send_failed`, без
   повторов;
-- исключение из `send_each` целиком (OAuth, сеть, учётные данные: SDK оборачивает
-  ошибку получения OAuth-токена в `UnknownError`) — проход останавливается
-  (следующие пачки упали бы так же), один `error` `push_send_batch_failed` за
-  проход. Уведомления этой и следующих пачек `release_claims` возвращает в
-  `pending` (`push_processed_at = NULL`) — их повторит следующий проход, а старше
-  6 ч он пометит `skipped`. Устройства не трогаются. Пачки `send_each` собираются
-  из целых уведомлений (`chunk_deliveries`), поэтому уведомление не бывает
-  отправлено частично. В повторе `retry_push_delivery` такой сбой планирует
-  следующий повтор, устройства не трогаются.
+- **сбой всей пачки** (`Outcome.network` и `SendReport.error`): OAuth-токен не
+  обновился, исключение из `send_each` или ошибка без HTTP-ответа хотя бы у одного
+  сообщения. SDK отдаёт сеть по каждому сообщению: `requests.Timeout` →
+  `DeadlineExceededError`, `ConnectionError` → `UnavailableError`, прочее без
+  ответа → `UnknownError`, у всех `http_response = None`. Проход останавливается
+  (следующие пачки упали бы так же), устройства не трогаются, Celery-повторов нет.
+  `release_claims` возвращает в `pending` с `push_processed_at = now` уведомления,
+  ни одно сообщение которых не получило ответа FCM (`SendReport.releasable`).
+  Уведомление с частью ответов остаётся `sent`: возврат продублировал бы ушедшее.
+  `claim_pending` берёт возвращённое снова только после паузы: возраст уведомления
+  на момент сбоя, от 1 до 5 мин (≈ удвоение от попытки к попытке; новые
+  уведомления без `push_processed_at` идут сразу), старше 6 ч — `skipped`. Лог
+  `push_send_batch_failed`: `error` с `series_start=true` в начале серии сбоев
+  (в БД нет других возвращённых уведомлений), дальше `warning`; первая успешная
+  отправка возвращённых, после которой их не осталось, — `info`
+  `push_send_recovered`. В повторе `retry_push_delivery` сбой пачки планирует
+  следующий повтор (`warning`), устройства не трогаются.
 Повтор шлёт только на устройства, которые всё ещё принадлежат получателю: токен
 мог перейти к другому пользователю.
 
@@ -630,9 +648,14 @@ refresh-токену, в том числе уже отозванному: пов
   (ежедневно 03:30 UTC). Клиенты регистрируются при каждом запуске, поэтому живые
   устройства не страдают; браузер, который не открывали дольше, снова
   зарегистрируется при следующем входе.
-- Пока FCM недоступен целиком, каждый проход (раз в 10 с) захватывает те же самые
-  старые уведомления и возвращает их в `pending`, а в лог пишется `error` раз в
-  10 с. Уведомления, которые за это время станут старше 6 ч, помечаются `skipped`.
+- Пока FCM недоступен целиком, возвращённые уведомления пробуются раз в 1–5 мин,
+  а каждое новое — сразу по появлении: проход делает не больше одной попытки
+  (`warning`). Уведомления, которые за это время станут старше 6 ч, помечаются
+  `skipped`. Если серия закончилась тем, что все возвращённые устарели, `info`
+  `push_send_recovered` не пишется.
+- Сетевой сбой посреди пачки теряет неотправленные сообщения уведомления, часть
+  сообщений которого получила ответ (на другие устройства получателя): повтор
+  продублировал бы ушедшее.
 - Повторы живут в Redis-брокере: рестарт Redis без персистентности теряет
   запланированные повторы (push — дополнение к ленте, лента не теряется).
 - `TTL` сообщения — фиксированные 21600 с от отправки: повтор через ~1,5 ч может
@@ -1102,7 +1125,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `services/file_storage.py` | Файловое хранилище: политики категорий (`CATEGORY_POLICIES`), валидация размера/реального MIME, генерация ключа, реестр `files`, presigned URL, удаление, права по category (`FileError`); **shift_geo_photo_fallback:** категория `shift_geo_photo` (политика как у `checklist_photo`: загрузка — любой участник org, чтение — владелец/admin/owner org/super_admin) |
 | `services/user_preference.py` | Личные настройки (`PreferenceError`, `PREFERENCES_LIMIT`=200): `list_preferences` (опц. `prefix` через `starts_with`), `put_preference` (проверка лимита + upsert `ON CONFLICT DO UPDATE`), `delete_preference` (идемпотентно, 0/1) |
 | `services/notification.py` | Центр уведомлений (`NotificationError`): `create_notification`/`bulk_create_notifications` (без `commit` — вызывается производителем события в его транзакции; push подхватывается Beat по `push_status='pending'`), `list_notifications`/`count_unread`, `get_notification` (своё, иначе 404), `mark_read` (идемпотентно)/`mark_all_read` |
-| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, переход `sent`/`skipped` двумя UPDATE на пачку), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`send_each` пачками из целых уведомлений; сбой пачки целиком останавливает отправку), `release_claims` (неотправленные — обратно в `pending`), `classify` (ответ FCM → исход), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
+| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, переход `sent`/`skipped` двумя UPDATE на пачку), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`ensure_access_token` и `send_each` пачками из целых уведомлений; сбой всей пачки — OAuth, исключение, сеть без HTTP-ответа — останавливает отправку), `drop_moved_devices` (перепроверка владельца перед отправкой), `release_claims` (уведомления без единого ответа FCM — обратно в `pending` с отметкой времени, пауза 1–5 мин), `has_release_backlog` (идёт ли серия сбоев), `classify` (ответ FCM → исход, сеть без ответа — `network`), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
 | `services/push_device.py` | **web_push**, async (`PushError`): `register_device` (upsert по `md5(token)`, перенос, лимит 10, advisory-lock), `delete_device` (своё, иначе 404), `delete_device_by_token` (для logout) |
 | `services/employee_test.py` | Тестирование сотрудников (`TestError`): CRUD шаблонов + инварианты (`validate_template_payload` — единый `TEST_TEMPLATE_INVALID`), `validate_template_only` (сухая проверка); назначения (`assign_template` — upsert + уведомление `test_assigned` в той же транзакции, `list_template_assignments`/`list_org_assignments`/`delete_assignment`, `get_latest_submitted_attempt_ids` — `DISTINCT ON`, для `TestAssignmentOut.last_attempt_id`); прохождение (`start_attempt`/`submit_attempt`/`compute_awarded` — all-or-nothing грейдинг); `get_attempt_review` (админский разбор попытки) |
 | `services/entitlements.py` | **tariffs:** слой энтайтлментов (`SubscriptionError`, `EffectiveStatus`, `PlanFeature`, `LimitKind`, `GRACE_DAYS`, `EXPIRING_SOON_DAYS`(7)): `compute_effective_status`/`grace_ends_at`/`days_left`/`period_reference` (чистые функции от дат через общий `_resolve`), `is_expiring_soon` (единый источник правды для «истекает в ближайшие N дней» — переиспользован в `list_admin_subscriptions` (`expiring_soon`) и `get_summary` (`expiring_in_7_days`), чтобы фильтр реестра и счётчик сводки не расходились), `get_plan`/`get_active_plan`/`get_subscription`/`get_effective_plan`, `count_employees`/`count_locations`, три проверки `require_active_subscription`/`require_feature`/`require_capacity` (вызываются из сервисов сразу после ролевых guard'ов — НЕ FastAPI `Depends()`, см. docstring модуля), `create_subscription_for_org` (автосоздание при `POST /organizations`) |
@@ -1158,7 +1181,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
 | `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
 | `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
-| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** один разбор за раз (advisory-блокировка), `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор временных ошибок (не по расписанию, `apply_async(countdown=…)`, `acks_late=False`) | Каждые 10 с (`expires=30`) |
+| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** один разбор за раз (advisory-блокировка), `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор HTTP-ответов FCM 429/500/503 (не по расписанию, `apply_async(countdown=…)`, `acks_late=False`, под той же advisory-блокировкой) | Каждые 10 с (`expires=30`) |
 | `tasks/push.py` | `cleanup_stale_push_devices` — **web_push:** удалить устройства без регистрации 60 дней (`last_seen_at`) | Ежедневно 03:30 UTC |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
@@ -1170,6 +1193,7 @@ refresh-токену, в том числе уже отозванному: пов
 - Redis 7 — брокер Celery + хранилище rate-limit (slowapi) и счётчиков lockout
 - Celery worker с встроенным Beat (один контейнер); включены task-события (`task_track_started`/`*_send_*_event`) для мониторинга (Flower в проде), `acks_late`, сигнал `task_failure` → structlog (+ Sentry через CeleryIntegration)
 - Синхронные DB-сессии для задач (`sync_session_factory` в `database.py`)
+- Оба движка (`engine`, `sync_engine`) — с `hide_parameters=True`: значения bind-параметров (FCM-токены, хэши паролей, коды) не попадают в текст `StatementError`, логи и Sentry; echo при `DEBUG` тоже без значений
 - Ещё одно sync-исключение: `services/push.py` (web_push) — его вызывают только Celery-задачи `tasks/push.py`
 - Исключение из правила «сервис принимает `AsyncSession`»: `services/checklist_notification.py` (R2–R4) написан на sync `Session` — его вызывают Beat-задачи напрямую, а async-путь (`finalize_shift_checklists`) через `AsyncSession.run_sync` в той же транзакции; async там только планирование R1 (`schedule_jobs_for_instances`)
 
