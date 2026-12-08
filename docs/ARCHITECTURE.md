@@ -8,8 +8,9 @@
 FCM на все устройства получателя; `retry_push_delivery` — повтор временных ошибок;
 `cleanup_stale_push_devices` (ежедневно 03:30 UTC) удаляет устройства без регистрации
 60 дней. Временные ошибки FCM устройство не удаляют (`failure_count`/`last_error_at` —
-мониторинг); сбой всей пачки (OAuth, сеть) возвращает уведомления в `pending` с паузой
-1–5 мин. SQL-движки — с `hide_parameters=True`. API: `GET /push/config`, `POST /push/devices`, `DELETE /push/devices/{id}`,
+мониторинг); сбой всей пачки (OAuth, соединение с FCM не установлено) возвращает
+уведомления моложе 30 мин в `pending` с паузой 1–5 мин. SQL-движки — с
+`hide_parameters=True`, Sentry — с рекурсивным `EventScrubber`. API: `GET /push/config`, `POST /push/devices`, `DELETE /push/devices/{id}`,
 `GET /notifications/{id}`, необязательный `push_token` в `POST /auth/logout`. Код
 `PUSH_DEVICE_NOT_FOUND` (404). Переменные `FIREBASE_CREDENTIALS_B64` (секрет),
 `FIREBASE_WEB_VAPID_KEY`; без ключей push выключен. Зависимость `firebase-admin`
@@ -555,7 +556,9 @@ Beat-задачи ничего не вызывают и не замедляют�
 `push_dispatch_already_running`). Медленный FCM не копит параллельные разборы, которые
 заняли бы все слоты `celery worker -B` и задержали бы остальные Beat-задачи. Повтор
 `retry_push_delivery` берёт ту же блокировку; занята — тот же повтор переносится на
-15 с (`RETRY_BUSY_COUNTDOWN`) без траты попытки: push занимает не больше одного слота.
+15 с (`RETRY_BUSY_COUNTDOWN`) без траты попытки (`info push_retry_deferred`): push
+занимает не больше одного слота. Задача получает `deadline` (`created_at` + 6 ч) и после
+него выходит без переноса (`info push_retry_expired`).
 
 **P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`. Подготовка сообщений —
 чистый Python, без SAVEPOINT: сбой одного уведомления помечает его `skipped` (лог
@@ -602,7 +605,10 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
   `message.token` (или текстом «registration token») — устройство удаляется;
 - успех — `last_success_at`, `failure_count = 0`;
 - HTTP-ответ FCM `QUOTA_EXCEEDED`/`RESOURCE_EXHAUSTED` (429), `UNAVAILABLE` (503),
-  `INTERNAL` (500), прочий `UNKNOWN` с ответом — `failure_count += 1` и
+  `INTERNAL` (500), прочий `UNKNOWN` с ответом, а также ошибка без HTTP-ответа,
+  после которой FCM мог принять сообщение (таймаут чтения, обрыв — SDK к этому
+  моменту уже повторил POST по `Retry(read=1)`; 200 с телом не-JSON), —
+  `failure_count += 1` и
   `last_error_at` **один раз за прогон**, только для мониторинга; успех в том же
   прогоне побеждает. **Устройство не удаляется
   никогда:** при опросе раз в 10 с минутный сбой FCM иначе снёс бы устройства всех
@@ -618,17 +624,21 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
 - прочий `INVALID_ARGUMENT` и иные ошибки — `warning` `push_send_failed`, без
   повторов;
 - **сбой всей пачки** (`Outcome.network` и `SendReport.error`): OAuth-токен не
-  обновился, исключение из `send_each` или ошибка без HTTP-ответа хотя бы у одного
-  сообщения. SDK отдаёт сеть по каждому сообщению: `requests.Timeout` →
-  `DeadlineExceededError`, `ConnectionError` → `UnavailableError`, прочее без
-  ответа → `UnknownError`, у всех `http_response = None`. Проход останавливается
-  (следующие пачки упали бы так же), устройства не трогаются, Celery-повторов нет.
+  обновился, исключение из `send_each` или у какого-то сообщения не установлено
+  соединение с FCM — запрос гарантированно не ушёл. SDK отдаёт сеть по каждому
+  сообщению (`requests.Timeout` → `DeadlineExceededError`, `ConnectionError` →
+  `UnavailableError`, прочее → `UnknownError`, у всех `http_response = None`),
+  поэтому `classify` смотрит причину: `FirebaseError.cause` → requests →
+  `MaxRetryError.reason`. `network` — только `NewConnectionError`,
+  `ConnectTimeoutError`, `NameResolutionError`. Проход останавливается (следующие
+  пачки упали бы так же), устройства не трогаются, Celery-повторов нет.
   `release_claims` возвращает в `pending` с `push_processed_at = now` уведомления,
-  ни одно сообщение которых не получило ответа FCM (`SendReport.releasable`).
-  Уведомление с частью ответов остаётся `sent`: возврат продублировал бы ушедшее.
-  `claim_pending` берёт возвращённое снова только после паузы: возраст уведомления
-  на момент сбоя, от 1 до 5 мин (≈ удвоение от попытки к попытке; новые
-  уведомления без `push_processed_at` идут сразу), старше 6 ч — `skipped`. Лог
+  ни одно сообщение которых не получило ответа FCM (`SendReport.releasable`), и
+  только моложе 30 мин (`RELEASE_MAX_AGE`); старшие остаются `sent`, `warning`
+  `push_release_too_old`. Уведомление с частью ответов остаётся `sent`: возврат
+  продублировал бы ушедшее. `claim_pending` берёт возвращённое снова только после
+  паузы: возраст уведомления на момент сбоя, от 1 до 5 мин (≈ удвоение от попытки
+  к попытке; новые уведомления без `push_processed_at` идут сразу). Лог
   `push_send_batch_failed`: `error` с `series_start=true` в начале серии сбоев
   (в БД нет других возвращённых уведомлений), дальше `warning`; первая успешная
   отправка возвращённых, после которой их не осталось, — `info`
@@ -650,9 +660,14 @@ refresh-токену, в том числе уже отозванному: пов
   зарегистрируется при следующем входе.
 - Пока FCM недоступен целиком, возвращённые уведомления пробуются раз в 1–5 мин,
   а каждое новое — сразу по появлении: проход делает не больше одной попытки
-  (`warning`). Уведомления, которые за это время станут старше 6 ч, помечаются
-  `skipped`. Если серия закончилась тем, что все возвращённые устарели, `info`
-  `push_send_recovered` не пишется.
+  (`warning`). Уведомление, которое упадёт снова в возрасте старше 30 мин,
+  остаётся `sent`: push теряется. Если серия закончилась так, что возвращённых не
+  осталось без успешной отправки, `info` `push_send_recovered` не пишется.
+- Дубль push возможен, когда FCM мог принять сообщение без ответа: SDK повторяет
+  POST после таймаута чтения или обрыва, и Celery-повтор (`transient`) шлёт его
+  ещё раз — до `len(RETRY_COUNTDOWNS)` раз. Если первая попытка urllib3 отправила
+  запрос, а повтор не смог соединиться, итог — ошибка соединения, уведомление
+  возвращается в `pending` (не старше 30 мин).
 - Сетевой сбой посреди пачки теряет неотправленные сообщения уведомления, часть
   сообщений которого получила ответ (на другие устройства получателя): повтор
   продублировал бы ушедшее.
@@ -1060,7 +1075,7 @@ refresh-токену, в том числе уже отозванному: пов
 
 > **Фильтры диапазона дат (date_filters).** Оба stats-эндпоинта принимают ровно один источник окна: пресет `period` (`day`/`week`/`month`, поведение не менялось) ЛИБО кастомный диапазон `date_from`/`date_to` (включительно по `Shift.started_at`, допускается открытый диапазон). Ошибки: `MISSING_STATS_RANGE` → `AMBIGUOUS_STATS_RANGE` → `INVALID_PERIOD` → `INVALID_DATE_RANGE` (этот порядок). В ответах stats добавлены `range_from`/`range_to` (фактически применённое окно), `period` стал nullable. Списочные эндпоинты смен получили валидацию `INVALID_DATE_RANGE`. Все границы нормализуются `services/shift.ensure_utc` (naive → UTC, aware → приведение к UTC) и в фильтрах, и в эхо-полях.
 
-> **Усиление безопасности (security_hardening).** Три класса защит. **(1) Rate-limit** (slowapi, `core/rate_limit.py`) на `register`/`verify`/`resend-code`/`login` — ключ = IP клиента (`utils/request.get_client_ip`, первый из `X-Forwarded-For` за Caddy). Хранилище счётчиков — Redis (`rate_limit_storage_uri`||`redis_url`; в тестах `memory://`), пороги из ENV (`*_RATE_LIMIT`). Превышение → `429 RATE_LIMIT_EXCEEDED` в конверте `{data,error}` + `Retry-After`. Лимитер выключаем флагом `rate_limit_enabled`. **(2) Счётчик попыток кода**: `verification_codes.attempts` атомарно (`UPDATE attempts = attempts+1`, commit до отдачи ошибки) растёт на каждый неверный `verify`; при `>= max_code_attempts` (5) код «сожжён» → `429 TOO_MANY_CODE_ATTEMPTS`, нужен `resend-code`. **(3) Блокировка аккаунта** (`services/lockout.py`, Redis-ключ `login_fail:{email}` с TTL = окно): после `max_login_failures` (10) неудач — `423 ACCOUNT_LOCKED` на `account_lockout_minutes` (15) независимо от верности пароля; успех сбрасывает счётчик. Блокировка по email одинаково для существующего/несуществующего email (без enumeration-оракула); per-IP rate-limit ловит распределённый перебор. **Sentry** (`core/sentry.py`) включается только при `SENTRY_DSN` (иначе no-op; dev/CI/тесты без сети), `send_default_pii=False`, `max_request_body_size="never"`. Необработанные 500 в норме перехватывает `try/except` внутри `logging_middleware` (`main.py`) — лог `unhandled_exception` через structlog (repr) + `capture_exception`, клиенту тот же конверт `{data:null, error:{code:"ERROR"}}` (доменные ошибки и `RequestValidationError` идут своими хендлерами и в Sentry не шлются). Перехват вынесен из `@app.exception_handler(Exception)` в middleware не просто так: Starlette кладёт обработчик голого `Exception` в `ServerErrorMiddleware` — самый внешний слой стека, снаружи `CORSMiddleware` — и ответ оттуда не получает `Access-Control-Allow-Origin` (браузер превращает такой 500 в «Failed to fetch»/«Load failed» вместо показа кода ошибки; bug на проде 2026-09-07…13). `logging_middleware` добавлен ДО `CORSMiddleware` и потому оказывается внутри него — построенный в try/except JSONResponse получает CORS-заголовки как обычный ответ. `@app.exception_handler(Exception)` остаётся зарегистрированным как страховка на случай исключения выше по стеку самого `logging_middleware` (например, в `CORSMiddleware`) — событие и Sentry не теряются, но CORS-заголовков в этом крайнем случае не будет. **Аудит** пишется в той же транзакции, что и действие (см. `services/audit.py`, ниже).
+> **Усиление безопасности (security_hardening).** Три класса защит. **(1) Rate-limit** (slowapi, `core/rate_limit.py`) на `register`/`verify`/`resend-code`/`login` — ключ = IP клиента (`utils/request.get_client_ip`, первый из `X-Forwarded-For` за Caddy). Хранилище счётчиков — Redis (`rate_limit_storage_uri`||`redis_url`; в тестах `memory://`), пороги из ENV (`*_RATE_LIMIT`). Превышение → `429 RATE_LIMIT_EXCEEDED` в конверте `{data,error}` + `Retry-After`. Лимитер выключаем флагом `rate_limit_enabled`. **(2) Счётчик попыток кода**: `verification_codes.attempts` атомарно (`UPDATE attempts = attempts+1`, commit до отдачи ошибки) растёт на каждый неверный `verify`; при `>= max_code_attempts` (5) код «сожжён» → `429 TOO_MANY_CODE_ATTEMPTS`, нужен `resend-code`. **(3) Блокировка аккаунта** (`services/lockout.py`, Redis-ключ `login_fail:{email}` с TTL = окно): после `max_login_failures` (10) неудач — `423 ACCOUNT_LOCKED` на `account_lockout_minutes` (15) независимо от верности пароля; успех сбрасывает счётчик. Блокировка по email одинаково для существующего/несуществующего email (без enumeration-оракула); per-IP rate-limit ловит распределённый перебор. **Sentry** (`core/sentry.py`) включается только при `SENTRY_DSN` (иначе no-op; dev/CI/тесты без сети), `send_default_pii=False`, `max_request_body_size="never"`, `event_scrubber=EventScrubber(recursive=True)` с `DEFAULT_DENYLIST` + `parameters`/`params`/`push_token`. Необработанные 500 в норме перехватывает `try/except` внутри `logging_middleware` (`main.py`) — лог `unhandled_exception` через structlog (repr) + `capture_exception`, клиенту тот же конверт `{data:null, error:{code:"ERROR"}}` (доменные ошибки и `RequestValidationError` идут своими хендлерами и в Sentry не шлются). Перехват вынесен из `@app.exception_handler(Exception)` в middleware не просто так: Starlette кладёт обработчик голого `Exception` в `ServerErrorMiddleware` — самый внешний слой стека, снаружи `CORSMiddleware` — и ответ оттуда не получает `Access-Control-Allow-Origin` (браузер превращает такой 500 в «Failed to fetch»/«Load failed» вместо показа кода ошибки; bug на проде 2026-09-07…13). `logging_middleware` добавлен ДО `CORSMiddleware` и потому оказывается внутри него — построенный в try/except JSONResponse получает CORS-заголовки как обычный ответ. `@app.exception_handler(Exception)` остаётся зарегистрированным как страховка на случай исключения выше по стеку самого `logging_middleware` (например, в `CORSMiddleware`) — событие и Sentry не теряются, но CORS-заголовков в этом крайнем случае не будет. **Аудит** пишется в той же транзакции, что и действие (см. `services/audit.py`, ниже).
 
 > **Аудит действий (audit_logs).** Запись создаётся из endpoint-слоя ПОСЛЕ успешного сервисного вызова и ДО `session.commit()` — один commit, аудит не расходится с фактом. Покрытие: `org.update/delete/invite_rotate`, `member.join/remove/role_update`, `settings.update`, `location.create/update/delete`, `shift.finish` (actor = инициатор, IP из запроса), а также системные `shift.auto_finish`/`pause.auto_finish` из Celery (`record_sync`, `actor_user_id = null`). `summary` — ключевые поля без секретов (инвайт-код и токены не пишутся). Чтение — только `GET /organizations/{id}/audit-logs` (owner/admin, `created_at DESC`, фильтры `action`/`actor_user_id`/`date_from`/`date_to` с `date_to` включительно, пагинация limit≤200); `actor_name` подмешивается batch-запросом по `users` (или «Система» при null-акторе). Записи неизменяемы и не удаляются через API.
 
@@ -1125,7 +1140,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `services/file_storage.py` | Файловое хранилище: политики категорий (`CATEGORY_POLICIES`), валидация размера/реального MIME, генерация ключа, реестр `files`, presigned URL, удаление, права по category (`FileError`); **shift_geo_photo_fallback:** категория `shift_geo_photo` (политика как у `checklist_photo`: загрузка — любой участник org, чтение — владелец/admin/owner org/super_admin) |
 | `services/user_preference.py` | Личные настройки (`PreferenceError`, `PREFERENCES_LIMIT`=200): `list_preferences` (опц. `prefix` через `starts_with`), `put_preference` (проверка лимита + upsert `ON CONFLICT DO UPDATE`), `delete_preference` (идемпотентно, 0/1) |
 | `services/notification.py` | Центр уведомлений (`NotificationError`): `create_notification`/`bulk_create_notifications` (без `commit` — вызывается производителем события в его транзакции; push подхватывается Beat по `push_status='pending'`), `list_notifications`/`count_unread`, `get_notification` (своё, иначе 404), `mark_read` (идемпотентно)/`mark_all_read` |
-| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, переход `sent`/`skipped` двумя UPDATE на пачку), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`ensure_access_token` и `send_each` пачками из целых уведомлений; сбой всей пачки — OAuth, исключение, сеть без HTTP-ответа — останавливает отправку), `drop_moved_devices` (перепроверка владельца перед отправкой), `release_claims` (уведомления без единого ответа FCM — обратно в `pending` с отметкой времени, пауза 1–5 мин), `has_release_backlog` (идёт ли серия сбоев), `classify` (ответ FCM → исход, сеть без ответа — `network`), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
+| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, переход `sent`/`skipped` двумя UPDATE на пачку), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`ensure_access_token` и `send_each` пачками из целых уведомлений; сбой всей пачки — OAuth, исключение, соединение с FCM не установлено — останавливает отправку), `drop_moved_devices` (перепроверка владельца перед отправкой), `release_claims` (уведомления без единого ответа FCM, моложе 30 мин — обратно в `pending` с отметкой времени, пауза 1–5 мин), `has_release_backlog` (идёт ли серия сбоев), `classify` (ответ FCM → исход; `network` — только если причина `NewConnectionError`/`ConnectTimeoutError`/`NameResolutionError`), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
 | `services/push_device.py` | **web_push**, async (`PushError`): `register_device` (upsert по `md5(token)`, перенос, лимит 10, advisory-lock), `delete_device` (своё, иначе 404), `delete_device_by_token` (для logout) |
 | `services/employee_test.py` | Тестирование сотрудников (`TestError`): CRUD шаблонов + инварианты (`validate_template_payload` — единый `TEST_TEMPLATE_INVALID`), `validate_template_only` (сухая проверка); назначения (`assign_template` — upsert + уведомление `test_assigned` в той же транзакции, `list_template_assignments`/`list_org_assignments`/`delete_assignment`, `get_latest_submitted_attempt_ids` — `DISTINCT ON`, для `TestAssignmentOut.last_attempt_id`); прохождение (`start_attempt`/`submit_attempt`/`compute_awarded` — all-or-nothing грейдинг); `get_attempt_review` (админский разбор попытки) |
 | `services/entitlements.py` | **tariffs:** слой энтайтлментов (`SubscriptionError`, `EffectiveStatus`, `PlanFeature`, `LimitKind`, `GRACE_DAYS`, `EXPIRING_SOON_DAYS`(7)): `compute_effective_status`/`grace_ends_at`/`days_left`/`period_reference` (чистые функции от дат через общий `_resolve`), `is_expiring_soon` (единый источник правды для «истекает в ближайшие N дней» — переиспользован в `list_admin_subscriptions` (`expiring_soon`) и `get_summary` (`expiring_in_7_days`), чтобы фильтр реестра и счётчик сводки не расходились), `get_plan`/`get_active_plan`/`get_subscription`/`get_effective_plan`, `count_employees`/`count_locations`, три проверки `require_active_subscription`/`require_feature`/`require_capacity` (вызываются из сервисов сразу после ролевых guard'ов — НЕ FastAPI `Depends()`, см. docstring модуля), `create_subscription_for_org` (автосоздание при `POST /organizations`) |
@@ -1137,7 +1152,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `core/celery_app.py` | Конфигурация Celery (брокер, beat schedule, task-события для мониторинга, `acks_late`, сигнал `task_failure` → structlog; Sentry в воркере) |
 | `core/rate_limit.py` | slowapi-`Limiter` (ключ = IP, Redis-хранилище, пороги из ENV) |
 | `core/redis.py` | Общий асинхронный Redis-клиент приложения (lockout); ленивый, подменяется fakeredis в тестах |
-| `core/sentry.py` | Инициализация Sentry (только при `SENTRY_DSN`, без PII и тел запросов) |
+| `core/sentry.py` | Инициализация Sentry (только при `SENTRY_DSN`, без PII и тел запросов; `EventScrubber(recursive=True)` по `DEFAULT_DENYLIST` + `parameters`/`params`/`push_token` — локальные переменные кадров остаются, значения под этими ключами `[Filtered]`) |
 | `core/logging.py` | Конфигурация structlog |
 
 ---
@@ -1181,7 +1196,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
 | `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
 | `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
-| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** один разбор за раз (advisory-блокировка), `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор HTTP-ответов FCM 429/500/503 (не по расписанию, `apply_async(countdown=…)`, `acks_late=False`, под той же advisory-блокировкой) | Каждые 10 с (`expires=30`) |
+| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** один разбор за раз (advisory-блокировка), `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery(notification_id, device_ids, attempt, deadline)` — повтор HTTP-ответов FCM 429/500/503 и ошибок без ответа, после которых FCM мог принять сообщение (не по расписанию, `apply_async(countdown=…)`, `acks_late=False`, под той же advisory-блокировкой, до `deadline` = `created_at` + 6 ч) | Каждые 10 с (`expires=30`) |
 | `tasks/push.py` | `cleanup_stale_push_devices` — **web_push:** удалить устройства без регистрации 60 дней (`last_seen_at`) | Ежедневно 03:30 UTC |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
@@ -1193,7 +1208,7 @@ refresh-токену, в том числе уже отозванному: пов
 - Redis 7 — брокер Celery + хранилище rate-limit (slowapi) и счётчиков lockout
 - Celery worker с встроенным Beat (один контейнер); включены task-события (`task_track_started`/`*_send_*_event`) для мониторинга (Flower в проде), `acks_late`, сигнал `task_failure` → structlog (+ Sentry через CeleryIntegration)
 - Синхронные DB-сессии для задач (`sync_session_factory` в `database.py`)
-- Оба движка (`engine`, `sync_engine`) — с `hide_parameters=True`: значения bind-параметров (FCM-токены, хэши паролей, коды) не попадают в текст `StatementError`, логи и Sentry; echo при `DEBUG` тоже без значений
+- Оба движка (`engine`, `sync_engine`) — с `hide_parameters=True`: значения bind-параметров (FCM-токены, хэши паролей, коды) не попадают в текст `StatementError` и через него в логи и сообщение события Sentry; echo при `DEBUG` тоже без значений. Локальные переменные кадров (в них параметры есть) в Sentry чистит `EventScrubber` (`core/sentry.py`)
 - Ещё одно sync-исключение: `services/push.py` (web_push) — его вызывают только Celery-задачи `tasks/push.py`
 - Исключение из правила «сервис принимает `AsyncSession`»: `services/checklist_notification.py` (R2–R4) написан на sync `Session` — его вызывают Beat-задачи напрямую, а async-путь (`finalize_shift_checklists`) через `AsyncSession.run_sync` в той же транзакции; async там только планирование R1 (`schedule_jobs_for_instances`)
 
