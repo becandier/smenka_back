@@ -7,11 +7,15 @@ import os
 os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
 os.environ.setdefault("RATE_LIMIT_STORAGE_URI", "memory://")
 
+import base64
+import json
 import uuid
 from collections.abc import AsyncGenerator, Generator
 
 import fakeredis.aioredis
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
@@ -20,6 +24,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from src.app.core import firebase
 from src.app.core import redis as redis_module
 from src.app.core.config import get_settings
 from src.app.core.database import Base, get_session
@@ -363,3 +368,52 @@ async def super_admin_headers(
     )
     token = response.json()["data"]["access_token"]
     return {"Authorization": f"Bearer {token}"}
+
+
+# ─── web_push: учётные данные Firebase ─────────────────────────────────────
+# Сервисный аккаунт с ключом, сгенерированным на лету: `credentials.Certificate` и
+# `initialize_app` проходят по-настоящему (без сети), а сама отправка мокается на
+# границе `firebase_admin.messaging.send_each`.
+TEST_VAPID_KEY = "test-web-vapid-public-key"
+
+
+@pytest.fixture(scope="session")
+def firebase_credentials_b64() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    info = {
+        "type": "service_account",
+        "project_id": "smenka-test",
+        "private_key_id": "test-key-id",
+        "private_key": pem,
+        "client_email": "push@smenka-test.iam.gserviceaccount.com",
+        "client_id": "1",
+        "token_uri": "https://oauth2.googleapis.com/token",
+    }
+    return base64.b64encode(json.dumps(info).encode()).decode()
+
+
+@pytest.fixture
+def push_enabled(
+    monkeypatch: pytest.MonkeyPatch, firebase_credentials_b64: str
+) -> Generator[None]:
+    """Push включён: учётные данные Firebase и VAPID-ключ заданы."""
+    monkeypatch.setattr(settings, "firebase_credentials_b64", firebase_credentials_b64)
+    monkeypatch.setattr(settings, "firebase_web_vapid_key", TEST_VAPID_KEY)
+    firebase.reset_firebase_app()
+    yield
+    firebase.reset_firebase_app()
+
+
+@pytest.fixture
+def push_disabled(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Push выключен: учётных данных нет (VAPID-ключ при этом задан)."""
+    monkeypatch.setattr(settings, "firebase_credentials_b64", "")
+    monkeypatch.setattr(settings, "firebase_web_vapid_key", TEST_VAPID_KEY)
+    firebase.reset_firebase_app()
+    yield
+    firebase.reset_firebase_app()
