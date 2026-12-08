@@ -5,14 +5,20 @@
   Интервал 10 с даёт задержку от коммита уведомления до отправки в пределах
   ~10–20 с (цель ТЗ — не больше минуты) без связи с кодом создания уведомлений:
   async-эндпоинты и sync Beat-задачи ничего не вызывают и не замедляются.
+  Одновременно идёт не больше одного разбора (advisory-блокировка): тик с
+  медленным FCM не копит параллельные задачи, которые заняли бы все слоты
+  воркера и задержали бы остальные Beat-задачи.
 - `retry_push_delivery` — повтор для устройств с временной ошибкой FCM,
   планируется с задержкой из `RETRY_COUNTDOWNS`.
 """
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+
+from sqlalchemy import func, select
 
 from src.app.core import firebase
 from src.app.core.celery_app import celery_app
@@ -26,6 +32,7 @@ logger = get_logger(__name__)
 # Предохранитель за один запуск: 50 × 64 = 3200 уведомлений — очередь после
 # простоя разбирается за несколько тиков, остаток доберёт следующий тик.
 DISPATCH_MAX_BATCHES = 50
+DISPATCH_LOCK_NAME = "dispatch_push_notifications"
 
 
 @dataclass(slots=True)
@@ -47,12 +54,28 @@ class _Totals:
         self.failed += applied.failed + applied.auth_errors
 
 
+@contextmanager
+def _single_dispatcher() -> Iterator[bool]:
+    """`True`, если этот разбор единственный. Блокировка уровня транзакции
+    держится на отдельном соединении до конца разбора и снимается при commit,
+    rollback или обрыве соединения — зависнуть после падения воркера не может.
+    Транзакция только с блокировкой не держит снимок и не мешает VACUUM."""
+    with get_sync_session() as session:
+        acquired = session.execute(
+            select(func.pg_try_advisory_xact_lock(func.hashtextextended(DISPATCH_LOCK_NAME, 0)))
+        ).scalar_one()
+        yield bool(acquired)
+
+
 def _deliver(deliveries: Sequence[Delivery], attempt: int) -> ApplyResult:
-    """Отправить, применить ответы FCM и запланировать повтор номер `attempt + 1`."""
+    """Отправить, применить ответы FCM и запланировать повтор номер `attempt + 1`.
+    `failure_count` устройств считает только первая отправка (`attempt == 0`)."""
     results = push_service.send_deliveries(deliveries)
     now = datetime.now(UTC)
     with get_sync_session() as session:
-        applied = push_service.apply_results(session, results, now=now)
+        applied = push_service.apply_results(
+            session, results, now=now, count_failures=attempt == 0
+        )
     _schedule_retries(applied.retries, attempt + 1, now)
     return applied
 
@@ -83,6 +106,14 @@ def _schedule_retries(retries: dict[uuid.UUID, RetryTarget], attempt: int, now: 
 
 @celery_app.task(name="dispatch_push_notifications", ignore_result=True)
 def dispatch_push_notifications() -> None:
+    with _single_dispatcher() as acquired:
+        if not acquired:
+            logger.info("push_dispatch_already_running")
+            return
+        _dispatch()
+
+
+def _dispatch() -> None:
     enabled = firebase.push_enabled()
     totals = _Totals()
     for _ in range(DISPATCH_MAX_BATCHES):
@@ -126,7 +157,11 @@ def dispatch_push_notifications() -> None:
         )
 
 
-@celery_app.task(name="retry_push_delivery", ignore_result=True)
+# `acks_late=False` (глобально в celery_app — `True`): упавший после отправки
+# воркер не должен получить задачу повторно и отправить push второй раз (P2).
+# Подтверждение приходит при старте выполнения, отложенная до `countdown` задача
+# до этого момента не подтверждена и рестарт воркера не теряет её.
+@celery_app.task(name="retry_push_delivery", ignore_result=True, acks_late=False)
 def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: int) -> None:
     """Повтор номер `attempt` отправки уведомления на устройства с временной ошибкой."""
     if not firebase.push_enabled():

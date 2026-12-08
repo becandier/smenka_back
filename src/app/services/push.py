@@ -86,8 +86,11 @@ class Outcome(enum.StrEnum):
     success = "success"
     remove = "remove"  # токен мёртв: удалить устройство
     transient = "transient"  # временная ошибка FCM: failure_count += 1, повтор
+    # `send_each` упал целиком временной ошибкой (например, не выдан OAuth-токен):
+    # повтор, но без `failure_count` — устройство тут ни при чём.
+    batch_failed = "batch_failed"
     auth_error = "auth_error"  # учётные данные/конфигурация: только лог
-    failed = "failed"  # прочие ошибки (сообщение, пачка): лог, без повтора
+    failed = "failed"  # прочие ошибки: лог, без повтора
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,8 +411,9 @@ def _result(delivery: Delivery, outcome: Outcome, exc: BaseException | None) -> 
 
 def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
     """Отправить сообщения пачками `send_each` по `FCM_MAX_MESSAGES_PER_CALL`. Сбой
-    одной пачки (исключение из `send_each`, например не получен OAuth-токен)
-    помечает её сообщения `failed` и не мешает остальным."""
+    одной пачки (исключение из `send_each`) не мешает остальным. Её сообщения
+    помечаются `batch_failed`, если исключение временное: SDK оборачивает в
+    `UnknownError` любую ошибку получения OAuth-токена. Иначе — `failed`."""
     results: list[DeliveryResult] = []
     for start in range(0, len(deliveries), FCM_MAX_MESSAGES_PER_CALL):
         chunk = list(deliveries[start : start + FCM_MAX_MESSAGES_PER_CALL])
@@ -421,7 +425,10 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
                 raise RuntimeError(msg)
         except Exception as exc:
             logger.error("push_send_batch_failed", messages=len(chunk), **error_fields(exc))
-            results.extend(_result(d, Outcome.failed, exc) for d in chunk)
+            outcome = (
+                Outcome.batch_failed if classify(exc) is Outcome.transient else Outcome.failed
+            )
+            results.extend(_result(d, outcome, exc) for d in chunk)
             continue
         for delivery, response in zip(chunk, responses, strict=True):
             error = None if response.success else response.exception
@@ -432,16 +439,25 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
 
 
 def apply_results(
-    session: Session, results: Sequence[DeliveryResult], *, now: datetime | None = None
+    session: Session,
+    results: Sequence[DeliveryResult],
+    *,
+    now: datetime | None = None,
+    count_failures: bool = True,
 ) -> ApplyResult:
     """Применить ответы FCM к устройствам (P7). Не коммитит.
 
     По устройству за прогон: есть «мёртвый токен» — удалить; есть успех —
     `last_success_at`, `failure_count = 0`; иначе есть временная ошибка —
-    `failure_count += 1` (один раз за прогон, а не за каждое сообщение: пачка
-    уведомлений во время сбоя FCM не должна сразу выбивать устройство), на 10-й
-    подряд устройство удаляется. Ошибки учётных данных пишутся одним `error` на
-    прогон, без повторов и без счётчика устройств."""
+    `failure_count += 1`, на 10-й подряд устройство удаляется. Счётчик растёт один
+    раз за прогон, а не за каждое сообщение: пачка уведомлений во время сбоя FCM не
+    должна сразу выбивать устройство. `count_failures=False` — прогон повтора:
+    повтор того же уведомления не считается новой неудачной отправкой.
+
+    Повтор планируется на каждое сообщение с временной ошибкой, если устройство
+    не удалено, — в том числе когда другое сообщение на это устройство в том же
+    прогоне прошло. Ошибки учётных данных пишутся одним `error` на прогон, без
+    повторов и без счётчика устройств."""
     now = now or datetime.now(UTC)
     applied = ApplyResult()
     outcomes: dict[uuid.UUID, set[Outcome]] = defaultdict(set)
@@ -450,7 +466,9 @@ def apply_results(
 
     remove = {d for d, o in outcomes.items() if Outcome.remove in o}
     success = {d for d, o in outcomes.items() if Outcome.success in o} - remove
-    transient = {d for d, o in outcomes.items() if Outcome.transient in o} - remove - success
+    transient: set[uuid.UUID] = set()
+    if count_failures:
+        transient = {d for d, o in outcomes.items() if Outcome.transient in o} - remove - success
 
     if remove:
         session.execute(
@@ -467,7 +485,7 @@ def apply_results(
             .values(last_success_at=now, failure_count=0)
             .execution_options(synchronize_session=False)
         )
-    alive: set[uuid.UUID] = set()
+    exhausted: set[uuid.UUID] = set()
     if transient:
         rows = session.execute(
             update(PushDevice)
@@ -477,7 +495,6 @@ def apply_results(
             .execution_options(synchronize_session=False)
         ).all()
         exhausted = {row.id for row in rows if row.failure_count >= MAX_CONSECUTIVE_FAILURES}
-        alive = {row.id for row in rows} - exhausted
         if exhausted:
             session.execute(
                 delete(PushDevice)
@@ -490,6 +507,7 @@ def apply_results(
                 )
         applied.removed += len(exhausted)
     applied.removed += len(remove)
+    gone = remove | exhausted
 
     retry_devices: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
     retry_created_at: dict[uuid.UUID, datetime] = {}
@@ -499,9 +517,9 @@ def apply_results(
         match item.outcome:
             case Outcome.success:
                 applied.success += 1
-            case Outcome.transient:
+            case Outcome.transient | Outcome.batch_failed:
                 applied.transient += 1
-                if item.delivery.device_id in alive:
+                if item.delivery.device_id not in gone:
                     retry_devices[item.delivery.notification_id].append(item.delivery.device_id)
                     retry_created_at[item.delivery.notification_id] = (
                         item.delivery.notification_created_at

@@ -546,6 +546,11 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 Откаченная транзакция строку не оставляет — push нет. Async-эндпоинты и sync
 Beat-задачи ничего не вызывают и не замедляются; задержка до отправки — ~10–20 с.
 Тик с `expires=30`: занятый воркер не выполняет накопившиеся тики подряд.
+Одновременно идёт не больше одного разбора: тик берёт
+`pg_try_advisory_xact_lock(hashtextextended('dispatch_push_notifications', 0))` на
+отдельном соединении и, если блокировку держит другой разбор, сразу выходит (лог
+`push_dispatch_already_running`). Медленный FCM не копит параллельные разборы, которые
+заняли бы все слоты `celery worker -B` и задержали бы остальные Beat-задачи.
 
 **P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`, каждое уведомление —
 свой SAVEPOINT (как в `dispatch_due_jobs`): сбой подготовки помечает его `skipped`
@@ -553,7 +558,10 @@ Beat-задачи ничего не вызывают и не замедляют�
 Транзакция захвата **коммитится до сети**: строки уведомлений не держатся
 заблокированными на время HTTP к FCM (иначе `POST /notifications/{id}/read` ждал бы
 таймаута FCM). Следствие — «не больше одного раза»: сбой воркера между захватом и
-отправкой теряет push, а не дублирует его. До 50 пачек за тик.
+отправкой теряет push, а не дублирует его. До 50 пачек за тик. Повтор
+`retry_push_delivery` — с `acks_late=False` (глобально `True`): задача
+подтверждается до выполнения, и упавший после отправки воркер не отправит push
+второй раз.
 
 **P3/P4 — пропуски.** `skipped` без отправки: уведомление старше 6 ч на момент
 обработки, push выключен (нет или невалидны учётные данные), у получателя нет
@@ -575,22 +583,28 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
 заглушено точечно.
 
 **P7 — ответы FCM** (`classify`). `send_each` по ≤100 сообщений (SDK шлёт пулом потоков, поток на сообщение) вне транзакции,
-таймаут HTTP 10 с (`httpTimeout`). Затем короткая транзакция по устройствам, по
-устройству за прогон:
+таймаут HTTP 10 с (`httpTimeout`). Затем короткая транзакция по устройствам. Исход
+по устройству за прогон:
 - `UNREGISTERED`, `SENDER_ID_MISMATCH`, `INVALID_ARGUMENT` с нарушением поля
   `message.token` (или текстом «registration token») — устройство удаляется;
 - успех — `last_success_at`, `failure_count = 0`;
 - `QUOTA_EXCEEDED`/`RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INTERNAL`, таймаут,
-  `UNKNOWN` — `failure_count += 1` **один раз за прогон** (пачка уведомлений во
-  время сбоя FCM не выбивает устройство сразу); 10 подряд — устройство удаляется;
-  иначе `retry_push_delivery` через 60/300/900/1800/1800 с (≤30 мин: отложенная
-  задача с `acks_late` переотдаётся Redis-брокером через `visibility_timeout` 1 ч);
-  повтор, который вышел бы за 6 ч от создания уведомления, не планируется;
+  `UNKNOWN` — `failure_count += 1` **один раз за прогон и только при первой
+  отправке**: пачка уведомлений во время сбоя FCM и цепочка повторов не выбивают
+  устройство сразу; успех в том же прогоне побеждает. 10 подряд — устройство
+  удаляется. Повтор `retry_push_delivery` планируется **на каждое сообщение** с
+  временной ошибкой, если устройство не удалено, — даже когда другое сообщение на
+  это устройство прошло. Задержки 60/300/900/1800/1800 с: не больше 30 мин, потому
+  что неподтверждённую отложенную задачу Redis-брокер переотдаёт через
+  `visibility_timeout` 1 ч. Повтор, который вышел бы за 6 ч от создания
+  уведомления, не планируется;
 - `THIRD_PARTY_AUTH_ERROR`, прочие `UNAUTHENTICATED`/`PERMISSION_DENIED` — один
   `error` `push_auth_failed` на прогон, без повторов и без счётчика;
 - прочий `INVALID_ARGUMENT` и иные ошибки — `warning` `push_send_failed`, без
-  повторов; исключение из `send_each` целиком (например, не получен OAuth-токен) —
-  `push_send_batch_failed`, сообщения пачки так же `failed`.
+  повторов;
+- исключение из `send_each` целиком — `error` `push_send_batch_failed`. Временное
+  (SDK оборачивает в `UnknownError` любую ошибку получения OAuth-токена) — повтор
+  без `failure_count`: устройство ни при чём. Прочее — без повторов.
 Повтор шлёт только на устройства, которые всё ещё принадлежат получателю: токен
 мог перейти к другому пользователю.
 
@@ -1128,7 +1142,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
 | `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
 | `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
-| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор временных ошибок (не по расписанию, `apply_async(countdown=…)`) | Каждые 10 с (`expires=30`) |
+| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** один разбор за раз (advisory-блокировка), `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор временных ошибок (не по расписанию, `apply_async(countdown=…)`, `acks_late=False`) | Каждые 10 с (`expires=30`) |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
 | `tasks/cleanup.py` | `purge_expired_files` — **storage_housekeeping** (заменяет `purge_expired_checklist_photos`): удаляет ОБЪЕКТ S3 (не строку) по трём правилам ПО ОЧЕРЕДИ, каждое со своим счётчиком в логе `files_purged` — `checklist_photo` (`created_at < now − CHECKLIST_PHOTO_RETENTION_DAYS`), `shift_geo_photo` (`created_at < now − SHIFT_GEO_PHOTO_RETENTION_DAYS`, фото старта смены без геопроверки — лицо сотрудника), `deleted_organization` (любая категория, `organization_id` организации с `is_deleted=true AND deleted_at < now − DELETED_ORG_FILE_RETENTION_DAYS`); общий инвариант кандидатов — `is_attached=true AND purged_at IS NULL`. Файл, подходящий под несколько правил, обрабатывается первым же (повторно не выбирается — `purged_at` уже стоит). Каждое правило — свой батч-цикл (до 20×500, `FOR UPDATE SKIP LOCKED`, commit после батча); `retention_days<=0` пропускает правило целиком; `StorageError` в батче останавливает ТОЛЬКО своё правило, остальные продолжают в этом же запуске | Ежедневно 02:00 UTC |

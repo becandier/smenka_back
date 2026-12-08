@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -50,12 +50,19 @@ def get_sync_test_session() -> Generator[Session]:
 
 
 class FakeFcm:
-    """Подмена `messaging.send_each`: успех по умолчанию, ошибка — по токену."""
+    """Подмена `messaging.send_each`: успех по умолчанию, ошибка — по токену или
+    по уведомлению (`errors_by_notification`)."""
 
     def __init__(self) -> None:
         self.calls: list[list[Any]] = []
         self.errors: dict[str, BaseException] = {}
+        self.errors_by_notification: dict[str, BaseException] = {}
         self.raise_error: BaseException | None = None
+
+    def _error(self, message: Any) -> BaseException | None:
+        notification_id = (message.data or {}).get("notification_id")
+        by_notification = self.errors_by_notification.get(notification_id)
+        return by_notification or self.errors.get(message.token)
 
     def __call__(self, messages: list[Any], dry_run: bool = False, app: Any = None) -> Any:
         assert app is not None
@@ -64,8 +71,8 @@ class FakeFcm:
             raise self.raise_error
         return messaging.BatchResponse(
             [
-                messaging.SendResponse(None, self.errors[m.token])
-                if m.token in self.errors
+                messaging.SendResponse(None, error)
+                if (error := self._error(m)) is not None
                 else messaging.SendResponse({"name": f"projects/p/messages/{i}"}, None)
                 for i, m in enumerate(messages)
             ]
@@ -353,11 +360,12 @@ class TestDispatch:
         }
         assert sorted(m.data["title"] for m in fcm.messages) == ["первое", "третье"]
 
-    async def test_failed_fcm_batch_does_not_stop_dispatch(
+    async def test_failed_fcm_batch_retried_without_penalty(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
     ):
-        """`send_each` упал целиком (например, не получен OAuth-токен): уведомление
-        остаётся `sent` (не шлётся повторно), устройство не наказывается."""
+        """`send_each` упал целиком временной ошибкой (SDK оборачивает сбой
+        получения OAuth-токена в `UnknownError`): уведомление остаётся `sent`,
+        устройство не наказывается, повтор запланирован."""
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1", failure_count=2)
         notification = await _notification(db_session, user)
@@ -371,7 +379,57 @@ class TestDispatch:
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
         assert saved.failure_count == 2
+        assert retries.call_args.kwargs == {
+            "args": [str(notification.id), [str(device.id)], 1],
+            "countdown": push_service.RETRY_COUNTDOWNS[0],
+        }
+
+    async def test_failed_fcm_batch_non_transient_not_retried(
+        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    ):
+        user = await _user(db_session)
+        device = await _device(db_session, user, "token-1", failure_count=2)
+        await _notification(db_session, user)
+        fcm.raise_error = ValueError("messages must not contain more than 500 elements.")
+
+        _dispatch()
+
+        saved = await _reload_device(db_session, device.id)
+        assert saved is not None
+        assert saved.failure_count == 2
         retries.assert_not_called()
+
+    async def test_dispatch_skips_when_already_running(
+        self, db_session: AsyncSession, fcm: FakeFcm
+    ):
+        """Пока идёт другой разбор (держит advisory-блокировку), тик ничего не делает."""
+        user = await _user(db_session)
+        await _device(db_session, user, "token-1")
+        notification = await _notification(db_session, user)
+        holder = sync_test_session_factory()
+        try:
+            holder.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        func.hashtextextended(push_tasks.DISPATCH_LOCK_NAME, 0)
+                    )
+                )
+            )
+            _dispatch()
+            assert fcm.calls == []
+            assert (await _reload_notification(db_session, notification.id)).push_status == (
+                NotificationPushStatus.pending
+            )
+        finally:
+            holder.rollback()
+            holder.close()
+
+        _dispatch()
+
+        assert fcm.tokens == ["token-1"]
+        assert (await _reload_notification(db_session, notification.id)).push_status == (
+            NotificationPushStatus.sent
+        )
 
     async def test_send_chunks_isolated(
         self, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
@@ -403,7 +461,11 @@ class TestDispatch:
         results = push_service.send_deliveries(deliveries)
 
         assert [len(call) for call in fcm.calls] == [2, 1]
-        assert [r.outcome for r in results] == [Outcome.failed, Outcome.failed, Outcome.success]
+        assert [r.outcome for r in results] == [
+            Outcome.batch_failed,
+            Outcome.batch_failed,
+            Outcome.success,
+        ]
 
 
 @pytest.mark.usefixtures("push_disabled")
@@ -500,6 +562,27 @@ class TestFcmResponses:
             "countdown": push_service.RETRY_COUNTDOWNS[0],
         }
 
+    async def test_transient_retried_even_if_other_message_succeeded(
+        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    ):
+        """Два уведомления на одно устройство в одном прогоне: одно прошло, другое
+        упёрлось в квоту. Устройство живо (`failure_count = 0`), но повтор для
+        второго уведомления всё равно планируется."""
+        user = await _user(db_session)
+        device = await _device(db_session, user, "token-1", failure_count=3)
+        await _notification(db_session, user)
+        throttled = await _notification(db_session, user)
+        fcm.errors_by_notification[str(throttled.id)] = messaging.QuotaExceededError("quota")
+
+        _dispatch()
+
+        saved = await _reload_device(db_session, device.id)
+        assert saved is not None
+        assert saved.failure_count == 0
+        assert saved.last_success_at is not None
+        retries.assert_called_once()
+        assert retries.call_args.kwargs["args"] == [str(throttled.id), [str(device.id)], 1]
+
     async def test_tenth_failure_removes_device(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
     ):
@@ -549,7 +632,15 @@ class TestFcmResponses:
         }
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
-        assert saved.failure_count == 2
+        # Повтор того же уведомления не считается новой неудачной отправкой:
+        # иначе цепочка повторов во время сбоя FCM выбивала бы живые устройства.
+        assert saved.failure_count == 1
+
+    def test_retry_task_acks_before_execution(self):
+        """Повтор подтверждается до выполнения: упавший после отправки воркер не
+        получит задачу снова и не отправит push второй раз (P2)."""
+        assert push_tasks.retry_push_delivery.acks_late is False
+        assert push_tasks.dispatch_push_notifications.acks_late is True
 
     async def test_retry_skips_device_moved_to_other_user(
         self, db_session: AsyncSession, fcm: FakeFcm
