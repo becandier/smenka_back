@@ -14,6 +14,7 @@
 - [x] R2: Beat `dispatch_checklist_notifications` (60 с, пачки 500, `FOR UPDATE SKIP LOCKED`), `checklist_reminder`/`checklist_overdue`, причины пропуска
 - [x] R3: `checklist_incomplete` руководителям в обоих путях финализации, однократно (`UPDATE ... RETURNING`); R4: owner + admin + профиль с `checklist_instances` ≥ view, без пользователя смены; одна sync-реализация, async через `run_sync`
 - [x] Дополнение аналитика (по итогам admin-трека): `organization_id` в `NotificationOut` (лента и `POST /notifications/{id}/read`), тест в `tests/test_notifications.py`
+- [x] Правка по перекрёстному ревью: явный `null` в NOT NULL полях `PATCH .../settings` → `422 VALIDATION_ERROR` вместо 500 (было и до фичи для всех булевых/целых полей); тесты в `tests/test_organization_settings.py`
 - [x] Тесты `tests/test_checklist_notification_rules.py`, `tests/test_checklist_notifications.py`, Celery-обёртки в `tests/test_tasks.py`
 - [x] `docs/openapi.json` — `TemplateCreate`/`TemplateUpdate`/`OrganizationSettingsUpdate`, компонент `ChecklistNotificationRuleInput` и enum-компоненты — точечно
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)

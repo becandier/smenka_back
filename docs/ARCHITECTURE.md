@@ -586,7 +586,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | PUT | `/api/v1/organizations/{id}/locations/{loc_id}/checklist-templates` | Задать чек-листы точки (PUT, замена; та же таблица связей, что и `.../locations` выше) | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-locations/nearby` | Точки организации в радиусе координат (`shift_start_location_choice`, `?latitude=&longitude=`), сортировка по расстоянию + `nearest_outside` | Bearer (org_member) |
 | GET | `/api/v1/organizations/{id}/settings` | Настройки организации | Bearer (owner) |
-| PATCH | `/api/v1/organizations/{id}/settings` | Обновить настройки (в т.ч. `checklist_incomplete_notify`) | Bearer (owner) |
+| PATCH | `/api/v1/organizations/{id}/settings` | Обновить настройки (в т.ч. `checklist_incomplete_notify`); явный `null` в поле с NOT NULL колонкой → `422 VALIDATION_ERROR` (`NOT_NULL_SETTINGS_FIELDS`), у `max_pause_minutes`/`max_pauses_per_shift` `null` — «без ограничений» | Bearer (owner) |
 | POST | `/api/v1/organizations/{id}/work-schedules` | Создать график работы | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-schedules` | Список графиков (+ role_ids/work_location_ids, опц. `include_paused`) | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/work-schedules/{schedule_id}` | Детали графика | Bearer (owner/admin) |
@@ -998,6 +998,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 - Redis 7 — брокер Celery + хранилище rate-limit (slowapi) и счётчиков lockout
 - Celery worker с встроенным Beat (один контейнер); включены task-события (`task_track_started`/`*_send_*_event`) для мониторинга (Flower в проде), `acks_late`, сигнал `task_failure` → structlog (+ Sentry через CeleryIntegration)
 - Синхронные DB-сессии для задач (`sync_session_factory` в `database.py`)
+- Исключение из правила «сервис принимает `AsyncSession`»: `services/checklist_notification.py` (R2–R4) написан на sync `Session` — его вызывают Beat-задачи напрямую, а async-путь (`finalize_shift_checklists`) через `AsyncSession.run_sync` в той же транзакции; async там только планирование R1 (`schedule_jobs_for_instances`)
 
 ---
 
