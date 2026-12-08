@@ -8,7 +8,7 @@
 
 ## Фича — Уведомления по чек-листам (`checklist_notifications`) `[~]`
 ТЗ: `../../docs/tasks/checklist_notifications/backend.md`  STATUS: `../../docs/tasks/checklist_notifications/STATUS.md`
-- [x] Таблицы `checklist_notification_rules` (CHECK 1–1440, UNIQUE deferrable) и `checklist_notification_jobs` (частичный индекс pending по `due_at`, частичный UNIQUE instance+rule), enum-типы, `organization_settings.checklist_incomplete_notify`; миграция `e1f2a3b4c5d6` (аддитивная, обратима)
+- [x] Таблицы `checklist_notification_rules` (CHECK 1–1440, UNIQUE deferrable) и `checklist_notification_jobs` (частичный индекс pending по `due_at`, частичный UNIQUE instance+rule), enum-типы, `organization_settings.checklist_incomplete_notify`; миграция `e1f2a3b4c5d6` (аддитивная, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым таблицам без расхождений)
 - [x] `notification_rules` в POST/PATCH/GET шаблона (в списке — полный список правил), PATCH — полный желаемый список; коды `CHECKLIST_NOTIFICATION_RULES_LIMIT`/`CHECKLIST_NOTIFICATION_RULE_DUPLICATE` (422), `CHECKLIST_NOTIFICATION_RULE_NOT_FOUND` (404)
 - [x] R1: задания-снимки на старте орг-смены (`after_start` от `max(план, факт)`, `before_end` только по графику)
 - [x] R2: Beat `dispatch_checklist_notifications` (60 с, пачки 500, `FOR UPDATE SKIP LOCKED`), `checklist_reminder`/`checklist_overdue`, причины пропуска
