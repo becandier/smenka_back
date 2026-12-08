@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.app.core.config import get_settings
-from src.app.core.database import get_session
+from src.app.core.database import engine, get_session, sync_engine
 from src.app.core.security import hash_password
 from src.app.main import app
 from src.app.models.audit_log import AuditLog
@@ -394,3 +394,12 @@ class TestGlobalExceptionHandler:
             assert body["error"]["code"] == "ERROR"
         finally:
             app.dependency_overrides.clear()
+
+
+class TestSqlParametersHidden:
+    def test_engines_hide_bind_parameters(self):
+        """Значения параметров SQL (FCM-токены, пароли, коды) не попадают в текст
+        `StatementError`, а через него — в логи и Sentry. Касается и sync-движка,
+        на котором работают задачи Celery."""
+        assert engine.sync_engine.hide_parameters is True
+        assert sync_engine.hide_parameters is True
