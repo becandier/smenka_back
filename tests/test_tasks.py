@@ -2081,7 +2081,10 @@ class TestChecklistNotificationTasks:
 
     async def _org_with_employee(
         self, db_session: AsyncSession, *, grace_minutes: int
-    ) -> tuple[User, User, Organization]:
+    ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+        """(owner_id, employee_id, org_id) — id, а не ORM-объекты: после
+        `expire_all()` обращение к атрибутам объекта в async-сессии — ленивая
+        загрузка вне greenlet."""
         owner = _make_user()
         employee = _make_user()
         db_session.add_all([owner, employee])
@@ -2100,7 +2103,7 @@ class TestChecklistNotificationTasks:
             )
         )
         await db_session.flush()
-        return owner, employee, org
+        return owner.id, employee.id, org.id
 
     async def _incomplete_notifications(self, db_session: AsyncSession) -> list[Notification]:
         db_session.expire_all()
@@ -2110,13 +2113,13 @@ class TestChecklistNotificationTasks:
         return list(result.scalars().all())
 
     async def test_grace_expiry_notifies_managers_once(self, db_session: AsyncSession) -> None:
-        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=30)
+        owner_id, employee_id, org_id = await self._org_with_employee(db_session, grace_minutes=30)
         shift_id = uuid.uuid4()
         db_session.add(
             Shift(
                 id=shift_id,
-                user_id=employee.id,
-                organization_id=org.id,
+                user_id=employee_id,
+                organization_id=org_id,
                 started_at=datetime.now(UTC) - timedelta(hours=2),
                 status=ShiftStatus.finished,
                 finished_at=datetime.now(UTC) - timedelta(minutes=31),
@@ -2132,8 +2135,8 @@ class TestChecklistNotificationTasks:
             finalize_expired_checklist_grace_periods()
 
         [notification] = await self._incomplete_notifications(db_session)
-        assert notification.user_id == owner.id
-        assert notification.organization_id == org.id
+        assert notification.user_id == owner_id
+        assert notification.organization_id == org_id
         assert notification.body is not None
         assert notification.body.startswith("Task Test User: «Открытие» — смена ")
         assert notification.payload is not None
@@ -2142,13 +2145,13 @@ class TestChecklistNotificationTasks:
     async def test_auto_finish_with_grace_disabled_notifies(
         self, db_session: AsyncSession
     ) -> None:
-        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=0)
+        owner_id, employee_id, org_id = await self._org_with_employee(db_session, grace_minutes=0)
         shift_id = uuid.uuid4()
         db_session.add(
             Shift(
                 id=shift_id,
-                user_id=employee.id,
-                organization_id=org.id,
+                user_id=employee_id,
+                organization_id=org_id,
                 started_at=datetime.now(UTC) - timedelta(hours=2),
                 status=ShiftStatus.active,
                 scheduled_start_at=datetime.now(UTC) - timedelta(hours=2),
@@ -2163,19 +2166,19 @@ class TestChecklistNotificationTasks:
             auto_finish_stale_shifts()
 
         [notification] = await self._incomplete_notifications(db_session)
-        assert notification.user_id == owner.id
+        assert notification.user_id == owner_id
         # Конец смены в тексте — плановый конец графика, проставленный авто-финишем.
         assert notification.body is not None
         assert "–" in notification.body
 
     async def test_dispatch_task_sends_due_job(self, db_session: AsyncSession) -> None:
-        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=30)
+        owner_id, employee_id, org_id = await self._org_with_employee(db_session, grace_minutes=30)
         shift_id = uuid.uuid4()
         db_session.add(
             Shift(
                 id=shift_id,
-                user_id=employee.id,
-                organization_id=org.id,
+                user_id=employee_id,
+                organization_id=org_id,
                 started_at=datetime.now(UTC) - timedelta(hours=2),
                 status=ShiftStatus.active,
             )
@@ -2184,7 +2187,7 @@ class TestChecklistNotificationTasks:
         instance = _make_pending_required_instance(shift_id)
         db_session.add(instance)
         template = ChecklistTemplate(
-            organization_id=org.id, name="Открытие", type=ChecklistType.shift_start
+            organization_id=org_id, name="Открытие", type=ChecklistType.shift_start
         )
         db_session.add(template)
         await db_session.flush()
@@ -2201,7 +2204,7 @@ class TestChecklistNotificationTasks:
         db_session.add(
             ChecklistNotificationJob(
                 id=job_id,
-                organization_id=org.id,
+                organization_id=org_id,
                 checklist_instance_id=instance.id,
                 rule_id=rule.id,
                 recipient=ChecklistNotificationRecipient.managers,
@@ -2234,7 +2237,7 @@ class TestChecklistNotificationTasks:
             .scalars()
             .all()
         )
-        assert [n.user_id for n in notifications] == [owner.id]
+        assert [n.user_id for n in notifications] == [owner_id]
 
 
 def test_dispatch_checklist_notifications_registered_in_beat_schedule() -> None:
