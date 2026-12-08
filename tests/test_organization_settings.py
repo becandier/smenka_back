@@ -138,8 +138,9 @@ class TestUpdateSettings:
     ):
         """Явный null в поле с NOT NULL колонкой — 422 в конверте, а не 500
         IntegrityError; значение в БД не меняется."""
+        org_id = organization.id  # после expire_all атрибут — ленивая загрузка вне greenlet
         resp = await client.patch(
-            f"/api/v1/organizations/{organization.id}/settings",
+            f"/api/v1/organizations/{org_id}/settings",
             headers=auth_headers,
             json={field: None},
         )
@@ -152,9 +153,7 @@ class TestUpdateSettings:
         db_session.expire_all()
         settings = (
             await db_session.execute(
-                select(OrganizationSettings).where(
-                    OrganizationSettings.organization_id == organization.id
-                )
+                select(OrganizationSettings).where(OrganizationSettings.organization_id == org_id)
             )
         ).scalar_one()
         assert getattr(settings, field) is default
