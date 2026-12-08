@@ -432,7 +432,7 @@
           "shifts"
         ],
         "summary": "Начать смену",
-        "description": "Начинает новую смену. Без `organization_id` — персональная смена. С `organization_id` — организационная смена (требуется членство, при включённой геопроверке нужны координаты). Допускается одна активная персональная смена + по одной на каждую организацию одновременно.",
+        "description": "Начинает новую смену. Без `organization_id` — персональная смена. Если пользователь состоит хотя бы в одной неудалённой организации (любая роль), персональная смена требует `personal_confirmed=true` — осознанного выбора на клиенте, иначе 409 `PERSONAL_SHIFT_NOT_CONFIRMED` (проверка до любых побочных эффектов и раньше `SHIFT_ALREADY_ACTIVE`); `personal_confirmed=true` вместе с `organization_id` — 422 `VALIDATION_ERROR` (shift_personal_guard). С `organization_id` — организационная смена (требуется членство, при включённой геопроверке нужны координаты). Допускается одна активная персональная смена + по одной на каждую организацию одновременно. Если геолокация на клиенте физически недоступна — вместо координат можно прислать `geo_fallback_photo_id` (файл категории `shift_geo_photo`) + `geo_fallback_reason` и обязательный `work_location_id`: смена стартует помеченной «без геопроверки» (shift_geo_photo_fallback).",
         "operationId": "start_shift_api_v1_shifts_start_post",
         "requestBody": {
           "content": {
@@ -4139,6 +4139,59 @@
             ],
             "title": "Longitude",
             "description": "Долгота (обязательно при геопроверке организации)"
+          },
+          "work_location_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Location Id",
+            "description": "UUID точки смены. При включённой геопроверке — необязательный явный выбор: точка валидируется (принадлежит организации и координаты внутри её радиуса, иначе 404 WORK_LOCATION_NOT_FOUND / 403 WORK_LOCATION_OUT_OF_RANGE) и используется как есть; не передан — сервер определяет ближайшую из совпавших зон (как раньше). При выключенной гео обязателен, если у организации включён `require_work_location`; иначе опционален"
+          },
+          "work_schedule_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Schedule Id",
+            "description": "UUID графика работы. Игнорируется для персональных смен. Если передан — обязан быть в эффективном наборе сотрудника (иначе SCHEDULE_NOT_AVAILABLE). Если не передан — сервер подставляет автоматически (1 доступный) или требует выбора (require_schedule=true и >1/0 доступных)"
+          },
+          "geo_fallback_photo_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Geo Fallback Photo Id",
+            "description": "UUID уже загруженного файла категории `shift_geo_photo` — снимок с камеры вместо координат, когда геолокация недоступна. Только вместе с `geo_fallback_reason`, только для организации с геопроверкой и только без координат; требует `work_location_id` (shift_geo_photo_fallback)"
+          },
+          "geo_fallback_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GeoFallbackReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Машинный код гео-ошибки клиента: GEO_PERMISSION_DENIED, GEO_PERMISSION_DENIED_FOREVER, GEO_SERVICE_DISABLED, GEO_UNAVAILABLE, GEO_UNSUPPORTED, GEO_INSECURE_CONTEXT. Только вместе с `geo_fallback_photo_id`"
+          },
+          "personal_confirmed": {
+            "type": "boolean",
+            "title": "Personal Confirmed",
+            "description": "Пользователь осознанно выбрал персональную смену (подтвердил на клиенте). Обязателен (`true`) для старта без `organization_id`, если пользователь состоит хотя бы в одной неудалённой организации, иначе 409 PERSONAL_SHIFT_NOT_CONFIRMED. Вместе с `organization_id` запрещён — 422 VALIDATION_ERROR (shift_personal_guard)",
+            "default": false
           }
         },
         "type": "object",
@@ -5960,6 +6013,19 @@
           "deleted"
         ],
         "title": "PreferenceDeleteResponse"
+      },
+      "GeoFallbackReason": {
+        "type": "string",
+        "enum": [
+          "GEO_PERMISSION_DENIED",
+          "GEO_PERMISSION_DENIED_FOREVER",
+          "GEO_SERVICE_DISABLED",
+          "GEO_UNAVAILABLE",
+          "GEO_UNSUPPORTED",
+          "GEO_INSECURE_CONTEXT"
+        ],
+        "title": "GeoFallbackReason",
+        "description": "Машинный код гео-ошибки клиента при старте смены по фото вместо координат\n(shift_geo_photo_fallback).\n\nЗначения — контракт с мобилкой (UPPER_SNAKE, как коды ошибок API), поэтому\nимена членов совпадают со значениями: в БД (VARCHAR(40)) хранится ровно тот\nкод, который прислал клиент. Набор фиксирован — произвольную строку сюда\nкласть нельзя."
       }
     },
     "securitySchemes": {

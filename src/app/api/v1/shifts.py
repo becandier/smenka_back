@@ -360,6 +360,11 @@ async def shift_stats(
     status_code=201,
     summary="Начать смену",
     description="Начинает новую смену. Без `organization_id` — персональная смена. "
+    "Если пользователь состоит хотя бы в одной неудалённой организации (любая роль), "
+    "персональная смена требует `personal_confirmed=true` — осознанного выбора на "
+    "клиенте, иначе 409 `PERSONAL_SHIFT_NOT_CONFIRMED` (проверка до любых побочных "
+    "эффектов и раньше `SHIFT_ALREADY_ACTIVE`); `personal_confirmed=true` вместе с "
+    "`organization_id` — 422 `VALIDATION_ERROR` (shift_personal_guard). "
     "С `organization_id` — организационная смена (требуется членство, при включённой "
     "геопроверке нужны координаты). Допускается одна активная персональная смена + "
     "по одной на каждую организацию одновременно. Если геолокация на клиенте "
@@ -380,6 +385,7 @@ async def start_shift(
     work_schedule_id = None
     geo_fallback_photo_id = None
     geo_fallback_reason = None
+    personal_confirmed = False
     if body is not None:
         org_id = uuid.UUID(body.organization_id) if body.organization_id else None
         lat = body.latitude
@@ -388,6 +394,7 @@ async def start_shift(
         work_schedule_id = body.work_schedule_id
         geo_fallback_photo_id = body.geo_fallback_photo_id
         geo_fallback_reason = body.geo_fallback_reason
+        personal_confirmed = body.personal_confirmed
 
     shift = await shift_service.start_shift(
         session,
@@ -399,6 +406,7 @@ async def start_shift(
         work_schedule_id=work_schedule_id,
         geo_fallback_photo_id=geo_fallback_photo_id,
         geo_fallback_reason=geo_fallback_reason,
+        personal_confirmed=personal_confirmed,
     )
     await session.commit()
     return ApiResponse.success(await _single_shift_response(session, shift))

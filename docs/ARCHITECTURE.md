@@ -1,6 +1,27 @@
 # Архитектура — текущее состояние
 
-Последнее обновление: 2026-11-09 (table_column_settings — личные настройки
+Последнее обновление: 2026-12-08 (shift_personal_guard — персональная смена
+участника организации только явно). `POST /shifts/start` принимает additive-поле
+`personal_confirmed: bool = false`. Правило старта: без `organization_id` (или с
+`null`/пустой строкой) пользователь, у которого есть хотя бы одна строка
+`organization_members` в организации с `is_deleted=false` (роль любая; owner под
+правило не попадает — он не member, ADR-001), получает `409
+PERSONAL_SHIFT_NOT_CONFIRMED`, пока не передаст `personal_confirmed=true`.
+Проверка (`services/shift.py::_is_member_of_active_org`) стоит в `start_shift`
+сразу после контекстно-независимой проверки `geo_fallback_*` и до побочных
+эффектов: до inline авто-финиша `_auto_finish_stale_for_user`, до
+`SHIFT_ALREADY_ACTIVE` и до создания записи — отклонённый запрос БД не меняет.
+`message` рассчитан на старые сборки, которые кода не знают и показывают его как
+есть. `personal_confirmed=true` вместе с `organization_id` отбивает схема
+`ShiftStartRequest` (`field_validator`) — `422 VALIDATION_ERROR` с
+`validation=[{field: "body.personal_confirmed", ...}]`. Не участник организации
+стартует персональную смену как раньше, флаг ему не нужен (`true` допустим).
+Ручная смена админа (`POST /organizations/{org_id}/shifts`) всегда
+организационная и не затронута; других путей создать смену с
+`organization_id IS NULL` от имени самого пользователя в коде нет. Таблицы не
+менялись, миграций нет. Подробности — `docs/tasks/shift_personal_guard/backend.md`.
+
+Предыдущее обновление: 2026-11-09 (table_column_settings — личные настройки
 пользователя). Новая таблица `user_preferences` (PK `(user_id, key)`, `value`
 JSONB, FK на `users` ON DELETE CASCADE) и три эндпоинта
 `GET/PUT/DELETE /users/me/preferences[/{key}]` — хранилище непрозрачных
@@ -435,7 +456,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | DELETE | `/api/v1/users/me/preferences/{key}` | Удалить настройку, идемпотентно `{deleted: 0\|1}` | Bearer |
 | GET | `/api/v1/shifts` | История смен (пагинация, фильтры; `scope`=`all`/`personal`/`organization`+`organization_id` — срез контекста, default `all`, `shift_history_scope`). Элемент несёт additive `earnings` (shift_history_earnings) — `null` для персональных и не-`finished` смен | Bearer |
 | GET | `/api/v1/shifts/stats` | Статистика: пресет `period` ЛИБО диапазон `date_from`/`date_to`; тот же `scope`/`organization_id`, что и у списка (`shift_history_scope`) — денег здесь нет и не будет (shift_history_earnings, вне scope) | Bearer |
-| POST | `/api/v1/shifts/start` | Начать смену (org-смена — резолвит график по R1/R3, опц. `work_schedule_id`; опц. `geo_fallback_photo_id`+`geo_fallback_reason` вместо координат — старт по фото при недоступной геолокации, `shift_geo_photo_fallback`) | Bearer |
+| POST | `/api/v1/shifts/start` | Начать смену (org-смена — резолвит график по R1/R3, опц. `work_schedule_id`; опц. `geo_fallback_photo_id`+`geo_fallback_reason` вместо координат — старт по фото при недоступной геолокации, `shift_geo_photo_fallback`; персональная смена участника неудалённой организации — только с `personal_confirmed=true`, иначе `409 PERSONAL_SHIFT_NOT_CONFIRMED`, `personal_confirmed` вместе с `organization_id` — `422 VALIDATION_ERROR`, `shift_personal_guard`) | Bearer |
 | GET | `/api/v1/shifts/{shift_id}` | Деталь СВОЕЙ смены по id (персональная или своя org-смена; чужая/несуществующая/удалённая → 404 SHIFT_NOT_FOUND). Объявлен после `/stats`/`/start` (shift_self_detail). Тот же `earnings`, что и в списке | Bearer |
 | POST | `/api/v1/shifts/{id}/pause` | Поставить на паузу | Bearer |
 | POST | `/api/v1/shifts/{id}/resume` | Возобновить | Bearer |
@@ -782,7 +803,7 @@ FK→`users.id` ON DELETE SET NULL, индексы `ix_*_is_archived` переи
 | `services/oauth_tokens.py` | Верификация id-токенов Google/Apple: JWKS-fetch с TTL-кэшем (форс-рефетч при неизвестном kid), RS256-decode, проверка iss/aud/exp/email_verified → `OAuthClaims` |
 | `services/oauth_provider_settings.py` | CRUD/чтение `oauth_provider_settings` (5 валидных комбинаций provider×client_type), `require_provider_setting` (kill-switch/не настроено → `OAUTH_PROVIDER_NOT_CONFIGURED`) |
 | `services/oauth.py` | Бизнес-логика входа: поиск по `sub`/автолинк по email/регистрация, выдача токенов, `get_oauth_config` для публичного эндпоинта |
-| `services/shift.py` | Lifecycle смен, статистика, автозавершение; **checklist_reports:** `validate_checklists_filter`, фильтр `checklists` в `get_org_shifts` (`_checklists_summary_subquery`/`_checklists_filter_condition`, join до пагинации); **member_display_name:** `ShiftIdentity.display_name`, `build_org_shift_identities`/`get_org_stats` обогащают `display_name` без N+1; **work_schedules:** `_resolve_org_shift_schedule` (R3 — резолв графика при старте), `compute_late_seconds` (R5), `_auto_finish_stale_for_user` переписан на `scheduled_end_at` (R4, только org-смены) + пишет аудит, `_has_overtime_condition`/`validate_has_overtime_filter` (фильтры списка org-смен); **manual_time_entry:** `get_org_shifts` получил `include_deleted`/`only_manual` (A5), `build_manual_actor_names` (имя админа created_by/edited_by без N+1 для орг-эндпоинтов); **shift_geo_photo_fallback:** `_resolve_geo_fallback_input` (контекстные проверки пары `geo_fallback_*` до похода в БД), ветка фолбэка в `_resolve_org_shift_start` (гео вкл + фото ⇒ точка обязательна), `_claim_geo_fallback_photo` (валидация файла + `is_attached=true` под `SELECT ... FOR UPDATE` — защита от повторного использования снимка), фильтр `geo_fallback` в `get_org_shifts` |
+| `services/shift.py` | Lifecycle смен, статистика, автозавершение; **checklist_reports:** `validate_checklists_filter`, фильтр `checklists` в `get_org_shifts` (`_checklists_summary_subquery`/`_checklists_filter_condition`, join до пагинации); **member_display_name:** `ShiftIdentity.display_name`, `build_org_shift_identities`/`get_org_stats` обогащают `display_name` без N+1; **work_schedules:** `_resolve_org_shift_schedule` (R3 — резолв графика при старте), `compute_late_seconds` (R5), `_auto_finish_stale_for_user` переписан на `scheduled_end_at` (R4, только org-смены) + пишет аудит, `_has_overtime_condition`/`validate_has_overtime_filter` (фильтры списка org-смен); **manual_time_entry:** `get_org_shifts` получил `include_deleted`/`only_manual` (A5), `build_manual_actor_names` (имя админа created_by/edited_by без N+1 для орг-эндпоинтов); **shift_geo_photo_fallback:** `_resolve_geo_fallback_input` (контекстные проверки пары `geo_fallback_*` до похода в БД), ветка фолбэка в `_resolve_org_shift_start` (гео вкл + фото ⇒ точка обязательна), `_claim_geo_fallback_photo` (валидация файла + `is_attached=true` под `SELECT ... FOR UPDATE` — защита от повторного использования снимка), фильтр `geo_fallback` в `get_org_shifts`; **shift_personal_guard:** `_is_member_of_active_org` (есть ли строка `organization_members` в неудалённой организации) — guard персонального старта в `start_shift` до `_auto_finish_stale_for_user` → `409 PERSONAL_SHIFT_NOT_CONFIRMED` без `personal_confirmed=true` |
 | `services/work_schedule.py` | Графики работы (`WorkScheduleError`): CRUD, назначения (роли/точки/личные overrides — калька `checklist_assignment.py`+`checklist_location.py`), `_compute_effective_schedules`/`get_effective_schedules` (R1 — глобальный/по точке/по роли канал + add/remove, отличие от чек-листов: график без привязок действует на всех), `compute_scheduled_window` (R2 — плановое окно с корректной обработкой ночных графиков и DST), `get_my_schedules`/`_build_my_schedule_items` (эффективный набор + плановое окно "сейчас" для мобилки), `change_shift_schedule` (R7) |
 | `services/overtime.py` | Заявки на переработку (`OvertimeError`): `create_overtime_request`/`delete_own_overtime_request` (владелец смены), `review_overtime_request` (owner/admin), `list_org_overtime_requests` (реестр), `get_latest_overtime_for_shifts` (для `ShiftResponse.overtime`, DISTINCT ON), `get_approved_overtime_minutes_by_shift` (для payroll) |
 | `services/organization.py` | CRUD организаций, инвайты, участники; **member_display_name:** `normalize_display_name` (trim/collapse `\n\r\t`→space, пусто→`None`, 1–100 символов иначе `INVALID_DISPLAY_NAME`, управляющие символы отклоняются), `update_member_display_name` (owner/admin/super_admin через `ensure_admin_or_owner`); **work_schedules:** `validate_timezone` (`zoneinfo`, иначе `INVALID_TIMEZONE`), `update_organization` принимает `name`/`timezone` независимо опционально; **admin_created_accounts:** `get_member` — единичный участник с загруженными user/custom_role, без проверки прав (переиспользуется `member_account.py`) |

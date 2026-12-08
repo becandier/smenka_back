@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from src.app.core.logging import get_logger
 from src.app.models.checklist import ChecklistInstance, ChecklistInstanceStatus
-from src.app.models.organization import OrganizationMember
+from src.app.models.organization import Organization, OrganizationMember
 from src.app.models.shift import (
     GeoFallbackReason,
     Pause,
@@ -128,6 +128,32 @@ class GeoFallbackStart:
 # (проверяется до похода в БД) и организация с выключенной геопроверкой (видно
 # только после чтения настроек) — сообщение у обоих отказов одно.
 _GEO_FALLBACK_NOT_APPLICABLE = "Старт по фото доступен только в организации с геопроверкой"
+
+# shift_personal_guard: текст адресован и старым сборкам, которые кода не знают и
+# показывают `message` как есть — поэтому он объясняет, что делать в обоих случаях.
+_PERSONAL_SHIFT_NOT_CONFIRMED = (
+    "Вы состоите в организации — выберите её на экране смены. Персональную смену можно "
+    "начать кнопкой «Начать персональную смену»; если такой кнопки нет — обновите "
+    "приложение."
+)
+
+
+async def _is_member_of_active_org(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    """Состоит ли пользователь хотя бы в одной неудалённой организации.
+
+    Роль участника любая (`admin`/`employee`). Owner участником не является
+    (ADR-001), поэтому владение организацией само по себе сюда не попадает.
+    """
+    result = await session.execute(
+        select(OrganizationMember.id)
+        .join(Organization, Organization.id == OrganizationMember.organization_id)
+        .where(
+            OrganizationMember.user_id == user_id,
+            Organization.is_deleted.is_(False),
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none() is not None
 
 
 def _resolve_geo_fallback_input(
@@ -566,10 +592,17 @@ async def start_shift(
     work_schedule_id: str | None = None,
     geo_fallback_photo_id: str | None = None,
     geo_fallback_reason: GeoFallbackReason | None = None,
+    personal_confirmed: bool = False,
 ) -> Shift:
     """Start a new shift.
 
     Rules:
+    - Персональная смена (`organization_id is None`) участника хотя бы одной
+      неудалённой организации стартует только с `personal_confirmed=True`, иначе
+      `409 PERSONAL_SHIFT_NOT_CONFIRMED` (shift_personal_guard). Проверка идёт до
+      побочных эффектов (inline авто-финиш, создание записи) и раньше
+      `SHIFT_ALREADY_ACTIVE`. Сочетание `organization_id` + `personal_confirmed`
+      отбивается ещё схемой запроса (422 VALIDATION_ERROR).
     - One active personal shift + one active org shift per org allowed simultaneously.
     - If org has geo_check_enabled, latitude/longitude must be provided and within
       at least one WorkLocation radius; точка определяется сервером (ближайшая зона).
@@ -589,6 +622,13 @@ async def start_shift(
         geo_fallback_photo_id,
         geo_fallback_reason,
     )
+
+    if (
+        organization_id is None
+        and not personal_confirmed
+        and await _is_member_of_active_org(session, user_id)
+    ):
+        raise ShiftError("PERSONAL_SHIFT_NOT_CONFIRMED", _PERSONAL_SHIFT_NOT_CONFIRMED, 409)
 
     await _auto_finish_stale_for_user(session, user_id)
 

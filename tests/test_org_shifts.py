@@ -240,7 +240,7 @@ class TestOrgShiftStart:
         resp1 = await client.post(
             "/api/v1/shifts/start",
             headers=employee_headers,
-            json={},
+            json={"personal_confirmed": True},
         )
         assert resp1.status_code == 201
         assert resp1.json()["data"]["organization_id"] is None
@@ -769,7 +769,7 @@ class TestShiftOwnerVisibility:
         resp = await client.post(
             "/api/v1/shifts/start",
             headers=employee_headers,
-            json={},
+            json={"personal_confirmed": True},
         )
         personal_shift_id = resp.json()["data"]["id"]
 

@@ -910,7 +910,9 @@ class TestOrgChecklistInstancesRegistry:
         await _start_shift(client, headers, org.id)
         # Персональная смена того же сотрудника — чек-листов не создаёт, но
         # проверяем, что реестр в принципе фильтрует по organization_id.
-        personal_resp = await client.post("/api/v1/shifts/start", headers=headers, json={})
+        personal_resp = await client.post(
+            "/api/v1/shifts/start", headers=headers, json={"personal_confirmed": True}
+        )
         assert personal_resp.status_code == 201
 
         resp = await client.get(

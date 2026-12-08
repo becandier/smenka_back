@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic_core import PydanticCustomError
 
 from src.app.models.shift import GeoFallbackReason
 from src.app.schemas.overtime import OvertimeInfo
@@ -298,6 +299,27 @@ class ShiftStartRequest(BaseModel):
         "GEO_PERMISSION_DENIED_FOREVER, GEO_SERVICE_DISABLED, GEO_UNAVAILABLE, "
         "GEO_UNSUPPORTED, GEO_INSECURE_CONTEXT. Только вместе с `geo_fallback_photo_id`",
     )
+    # Объявлено последним: валидатор читает уже провалидированный `organization_id`
+    # из `info.data`, а pydantic проверяет поля в порядке объявления.
+    personal_confirmed: bool = Field(
+        default=False,
+        description="Пользователь осознанно выбрал персональную смену (подтвердил на "
+        "клиенте). Обязателен (`true`) для старта без `organization_id`, если пользователь "
+        "состоит хотя бы в одной неудалённой организации, иначе 409 "
+        "PERSONAL_SHIFT_NOT_CONFIRMED. Вместе с `organization_id` запрещён — 422 "
+        "VALIDATION_ERROR (shift_personal_guard)",
+    )
+
+    @field_validator("personal_confirmed")
+    @classmethod
+    def _personal_only_without_organization(cls, value: bool, info: ValidationInfo) -> bool:
+        # «Передан» в том же смысле, что и в роуте: пустая строка = персональная смена.
+        if value and info.data.get("organization_id"):
+            raise PydanticCustomError(
+                "personal_confirmed_with_organization",
+                "personal_confirmed допустим только без organization_id",
+            )
+        return value
 
 
 # --- manual_time_entry: ручной ввод/правка/удаление смены администратором ---
