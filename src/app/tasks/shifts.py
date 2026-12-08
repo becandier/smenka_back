@@ -16,6 +16,10 @@ from src.app.models.organization_settings import (
 )
 from src.app.models.shift import Shift, ShiftFinishReason, ShiftStatus
 from src.app.services import audit as audit_service
+from src.app.services.checklist_notification import (
+    FinalizedInstance,
+    notify_shift_checklists_incomplete,
+)
 
 logger = get_logger(__name__)
 
@@ -34,13 +38,20 @@ def _has_live_incomplete_required_sync(session: Session, shift_id: uuid.UUID) ->
     return result.scalar_one() > 0
 
 
-def _finalize_shift_checklists_sync(session: Session, shift_id: uuid.UUID) -> bool:
+def _finalize_shift_checklists_sync(
+    session: Session,
+    shift_id: uuid.UUID,
+    *,
+    finished_at: datetime | None = None,
+) -> bool:
     """Sync-версия checklist_instance.finalize_shift_checklists: терминально
-    зафиксировать незакрытые обязательные pending → incomplete.
+    зафиксировать незакрытые обязательные pending → incomplete и уведомить
+    руководителей о переведённых этим вызовом (checklist_notifications, R3 —
+    та же реализация, что и в async-пути).
 
     Returns True if the shift now has incomplete required checklists.
     """
-    session.execute(
+    result = session.execute(
         update(ChecklistInstance)
         .where(
             ChecklistInstance.shift_id == shift_id,
@@ -48,21 +59,33 @@ def _finalize_shift_checklists_sync(session: Session, shift_id: uuid.UUID) -> bo
             ChecklistInstance.is_required.is_(True),
         )
         .values(status=ChecklistInstanceStatus.incomplete)
+        .returning(
+            ChecklistInstance.id,
+            ChecklistInstance.name,
+            ChecklistInstance.template_id,
+            ChecklistInstance.created_at,
+        )
     )
-    return _has_live_incomplete_required_sync(session, shift_id)
+    finalized = [FinalizedInstance(*row) for row in result.tuples().all()]
+    has_incomplete = _has_live_incomplete_required_sync(session, shift_id)
+    if finalized:
+        notify_shift_checklists_incomplete(session, shift_id, finalized, finished_at=finished_at)
+    return has_incomplete
 
 
 def _close_shift_checklists_sync(
     session: Session,
     shift_id: uuid.UUID,
     grace_minutes: int,
+    *,
+    finished_at: datetime | None = None,
 ) -> bool:
     """Sync-версия checklist_instance.close_shift_checklists (checklist_grace_period):
     вызывается при завершении смены (авто-финиш по графику). `grace_minutes <= 0` —
     прежнее поведение, терминальная фиксация сразу; иначе экземпляры остаются
     `pending` (окно дозаполнения открыто), а возвращается live-снимок."""
     if grace_minutes <= 0:
-        return _finalize_shift_checklists_sync(session, shift_id)
+        return _finalize_shift_checklists_sync(session, shift_id, finished_at=finished_at)
     return _has_live_incomplete_required_sync(session, shift_id)
 
 
@@ -108,12 +131,14 @@ def auto_finish_stale_shifts() -> None:
                 if org_s is not None
                 else DEFAULT_CHECKLIST_GRACE_MINUTES
             )
-            has_incomplete = _close_shift_checklists_sync(session, shift.id, grace_minutes)
-            shift.has_incomplete_required_checklists = has_incomplete
-
             finish_at = shift.scheduled_end_at
             if finish_at is None:
                 continue  # narrowing для mypy — уже отфильтровано в WHERE
+            has_incomplete = _close_shift_checklists_sync(
+                session, shift.id, grace_minutes, finished_at=finish_at
+            )
+            shift.has_incomplete_required_checklists = has_incomplete
+
             for pause in shift.pauses:
                 if pause.finished_at is None:
                     pause.finished_at = finish_at

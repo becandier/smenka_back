@@ -16,16 +16,26 @@ from src.app.models.audit_log import AuditLog
 from src.app.models.checklist import (
     ChecklistInstance,
     ChecklistInstanceStatus,
+    ChecklistTemplate,
     ChecklistType,
 )
+from src.app.models.checklist_notification import (
+    ChecklistNotificationAnchor,
+    ChecklistNotificationJob,
+    ChecklistNotificationJobStatus,
+    ChecklistNotificationRecipient,
+    ChecklistNotificationRule,
+)
 from src.app.models.file import File, FileCategory
-from src.app.models.organization import Organization
+from src.app.models.notification import Notification
+from src.app.models.organization import MemberRole, Organization, OrganizationMember
 from src.app.models.organization_settings import OrganizationSettings
 from src.app.models.shift import Pause, Shift, ShiftFinishReason, ShiftStatus
 from src.app.models.user import RefreshToken, User, VerificationCode
 from src.app.models.work_schedule import WorkSchedule
 from src.app.services.file_storage import CATEGORY_POLICIES
 from src.app.tasks import cleanup as cleanup_tasks
+from src.app.tasks.checklist_notifications import dispatch_checklist_notifications
 from src.app.tasks.cleanup import (
     cleanup_expired_tokens,
     cleanup_orphan_files,
@@ -2059,3 +2069,178 @@ class TestReconcileStorageObjects:
             reconcile_storage_objects()
 
         assert delete_called is False
+
+
+# --- checklist_notifications: Celery-обёртки с реальным коммитом -------------
+
+
+class TestChecklistNotificationTasks:
+    """R2/R3 через настоящие Celery-задачи и отдельное sync-подключение.
+    Подробные сценарии (причины пропуска, получатели, тексты) — в
+    tests/test_checklist_notifications.py на той же sync-логике."""
+
+    async def _org_with_employee(
+        self, db_session: AsyncSession, *, grace_minutes: int
+    ) -> tuple[User, User, Organization]:
+        owner = _make_user()
+        employee = _make_user()
+        db_session.add_all([owner, employee])
+        await db_session.flush()
+        org = _make_org(owner_id=owner.id)
+        db_session.add(org)
+        await db_session.flush()
+        db_session.add(
+            OrganizationSettings(
+                id=uuid.uuid4(), organization_id=org.id, checklist_grace_minutes=grace_minutes
+            )
+        )
+        db_session.add(
+            OrganizationMember(
+                organization_id=org.id, user_id=employee.id, role=MemberRole.employee
+            )
+        )
+        await db_session.flush()
+        return owner, employee, org
+
+    async def _incomplete_notifications(self, db_session: AsyncSession) -> list[Notification]:
+        db_session.expire_all()
+        result = await db_session.execute(
+            select(Notification).where(Notification.type == "checklist_incomplete")
+        )
+        return list(result.scalars().all())
+
+    async def test_grace_expiry_notifies_managers_once(self, db_session: AsyncSession) -> None:
+        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=30)
+        shift_id = uuid.uuid4()
+        db_session.add(
+            Shift(
+                id=shift_id,
+                user_id=employee.id,
+                organization_id=org.id,
+                started_at=datetime.now(UTC) - timedelta(hours=2),
+                status=ShiftStatus.finished,
+                finished_at=datetime.now(UTC) - timedelta(minutes=31),
+                has_incomplete_required_checklists=True,
+            )
+        )
+        await db_session.flush()
+        db_session.add(_make_pending_required_instance(shift_id))
+        await db_session.commit()
+
+        with patch("src.app.tasks.shifts.get_sync_session", get_sync_test_session):
+            finalize_expired_checklist_grace_periods()
+            finalize_expired_checklist_grace_periods()
+
+        [notification] = await self._incomplete_notifications(db_session)
+        assert notification.user_id == owner.id
+        assert notification.organization_id == org.id
+        assert notification.body is not None
+        assert notification.body.startswith("Task Test User: «Открытие» — смена ")
+        assert notification.payload is not None
+        assert notification.payload["shift_id"] == str(shift_id)
+
+    async def test_auto_finish_with_grace_disabled_notifies(
+        self, db_session: AsyncSession
+    ) -> None:
+        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=0)
+        shift_id = uuid.uuid4()
+        db_session.add(
+            Shift(
+                id=shift_id,
+                user_id=employee.id,
+                organization_id=org.id,
+                started_at=datetime.now(UTC) - timedelta(hours=2),
+                status=ShiftStatus.active,
+                scheduled_start_at=datetime.now(UTC) - timedelta(hours=2),
+                scheduled_end_at=datetime.now(UTC) - timedelta(minutes=5),
+            )
+        )
+        await db_session.flush()
+        db_session.add(_make_pending_required_instance(shift_id))
+        await db_session.commit()
+
+        with patch("src.app.tasks.shifts.get_sync_session", get_sync_test_session):
+            auto_finish_stale_shifts()
+
+        [notification] = await self._incomplete_notifications(db_session)
+        assert notification.user_id == owner.id
+        # Конец смены в тексте — плановый конец графика, проставленный авто-финишем.
+        assert notification.body is not None
+        assert "–" in notification.body
+
+    async def test_dispatch_task_sends_due_job(self, db_session: AsyncSession) -> None:
+        owner, employee, org = await self._org_with_employee(db_session, grace_minutes=30)
+        shift_id = uuid.uuid4()
+        db_session.add(
+            Shift(
+                id=shift_id,
+                user_id=employee.id,
+                organization_id=org.id,
+                started_at=datetime.now(UTC) - timedelta(hours=2),
+                status=ShiftStatus.active,
+            )
+        )
+        await db_session.flush()
+        instance = _make_pending_required_instance(shift_id)
+        db_session.add(instance)
+        template = ChecklistTemplate(
+            organization_id=org.id, name="Открытие", type=ChecklistType.shift_start
+        )
+        db_session.add(template)
+        await db_session.flush()
+        rule = ChecklistNotificationRule(
+            template_id=template.id,
+            anchor=ChecklistNotificationAnchor.after_start,
+            offset_minutes=60,
+            recipient=ChecklistNotificationRecipient.managers,
+            position=0,
+        )
+        db_session.add(rule)
+        await db_session.flush()
+        job_id = uuid.uuid4()
+        db_session.add(
+            ChecklistNotificationJob(
+                id=job_id,
+                organization_id=org.id,
+                checklist_instance_id=instance.id,
+                rule_id=rule.id,
+                recipient=ChecklistNotificationRecipient.managers,
+                anchor=ChecklistNotificationAnchor.after_start,
+                offset_minutes=60,
+                due_at=datetime.now(UTC) - timedelta(minutes=1),
+            )
+        )
+        await db_session.commit()
+
+        with patch(
+            "src.app.tasks.checklist_notifications.get_sync_session", get_sync_test_session
+        ):
+            dispatch_checklist_notifications()
+            dispatch_checklist_notifications()
+
+        db_session.expire_all()
+        job = (
+            await db_session.execute(
+                select(ChecklistNotificationJob).where(ChecklistNotificationJob.id == job_id)
+            )
+        ).scalar_one()
+        assert job.status == ChecklistNotificationJobStatus.sent
+        notifications = (
+            (
+                await db_session.execute(
+                    select(Notification).where(Notification.type == "checklist_overdue")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [n.user_id for n in notifications] == [owner.id]
+
+
+def test_dispatch_checklist_notifications_registered_in_beat_schedule() -> None:
+    from src.app.core.celery_app import celery_app
+
+    entry = celery_app.conf.beat_schedule.get("dispatch-checklist-notifications")
+    assert entry is not None
+    assert entry["task"] == "dispatch_checklist_notifications"
+    assert entry["schedule"] == 60.0

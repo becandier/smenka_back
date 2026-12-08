@@ -30,6 +30,11 @@ from src.app.models.user import User
 from src.app.models.work_location import WorkLocation
 from src.app.services.checklist_assignment import _compute_effective
 from src.app.services.checklist_location import get_location_ids_for_templates, matches_location
+from src.app.services.checklist_notification import (
+    FinalizedInstance,
+    notify_shift_checklists_incomplete,
+    schedule_jobs_for_instances,
+)
 from src.app.services.checklist_template import ChecklistError
 from src.app.services.common import ensure_permission, has_permission
 from src.app.services.organization import get_organization
@@ -126,6 +131,8 @@ async def create_instances_for_shift(
         shift_id=str(shift.id),
         count=len(created),
     )
+    # checklist_notifications R1: задания по правилам шаблонов — снимок на старте.
+    await schedule_jobs_for_instances(session, shift, created)
     return created
 
 
@@ -293,6 +300,8 @@ async def close_shift_checklists(
     session: AsyncSession,
     shift_id: uuid.UUID,
     organization_id: uuid.UUID | None,
+    *,
+    finished_at: datetime | None = None,
 ) -> bool:
     """Точка входа для завершения смены (`finish_shift`, inline и Celery
     авто-финиш по графику): решает, финализировать ли обязательные чек-листы
@@ -305,10 +314,14 @@ async def close_shift_checklists(
     живой снимок «остались ли незакрытые обязательные» на момент завершения
     (при отсутствии чек-листов равно `False`). Терминальная фиксация по
     истечении окна — задача `finalize_expired_checklist_grace_periods`.
+
+    `finished_at` — момент закрытия смены для текста уведомления
+    `checklist_incomplete` (checklist_notifications, R3): вызывающий проставляет
+    его в смену уже после этой функции.
     """
     grace_minutes = await get_checklist_grace_minutes(session, organization_id)
     if grace_minutes <= 0:
-        return await finalize_shift_checklists(session, shift_id)
+        return await finalize_shift_checklists(session, shift_id, finished_at=finished_at)
     return await _has_live_incomplete_required(session, shift_id)
 
 
@@ -867,6 +880,8 @@ async def cleanup_shift_photo_files(
 async def finalize_shift_checklists(
     session: AsyncSession,
     shift_id: uuid.UUID,
+    *,
+    finished_at: datetime | None = None,
 ) -> bool:
     """Терминально зафиксировать статус обязательных чек-листов: незакрытые
     pending → incomplete. Возврата в pending для этих экземпляров больше нет —
@@ -879,8 +894,13 @@ async def finalize_shift_checklists(
     означает «остались не-satisfied обязательные пункты» (включая отсутствие
     обязательного фото). Returns True если у смены остались незакрытые обязательные
     экземпляры. Caller выставляет shift.has_incomplete_required_checklists.
+
+    checklist_notifications R3: экземпляры, которые перевёл в `incomplete` именно
+    этот вызов (`RETURNING`), уходят руководителям одним уведомлением на смену.
+    Повторный вызов ничего не переводит — дубля нет. Выбор получателей и текст —
+    общая sync-реализация, та же, что у Celery-пути (`run_sync`).
     """
-    await session.execute(
+    result = await session.execute(
         update(ChecklistInstance)
         .where(
             ChecklistInstance.shift_id == shift_id,
@@ -888,11 +908,22 @@ async def finalize_shift_checklists(
             ChecklistInstance.is_required.is_(True),
         )
         .values(status=ChecklistInstanceStatus.incomplete)
+        .returning(
+            ChecklistInstance.id,
+            ChecklistInstance.name,
+            ChecklistInstance.template_id,
+            ChecklistInstance.created_at,
+        )
     )
+    finalized = [FinalizedInstance(*row) for row in result.tuples().all()]
     # После UPDATE ни один обязательный экземпляр не остаётся pending — «не completed»
     # здесь равносильно «incomplete», проверка та же, что и во время открытого окна.
     has_incomplete = await _has_live_incomplete_required(session, shift_id)
     await session.flush()
+    if finalized:
+        await session.run_sync(
+            notify_shift_checklists_incomplete, shift_id, finalized, finished_at=finished_at
+        )
     return has_incomplete
 
 

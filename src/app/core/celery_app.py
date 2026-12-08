@@ -36,6 +36,7 @@ celery_app.conf.update(
         "src.app.tasks.shifts",
         "src.app.tasks.cleanup",
         "src.app.tasks.subscriptions",
+        "src.app.tasks.checklist_notifications",
     ],
     beat_schedule={
         "auto-finish-stale-shifts": {
@@ -54,6 +55,12 @@ celery_app.conf.update(
             # 60с, как auto-finish-stale-shifts (checklist_grace_period): терминальная
             # фиксация обязательных чек-листов по истечении окна дозаполнения без
             # заметной задержки для отчётов.
+            "schedule": 60.0,
+        },
+        "dispatch-checklist-notifications": {
+            "task": "dispatch_checklist_notifications",
+            # 60с (checklist_notifications, R2): точность напоминаний — минута;
+            # выборка по частичному индексу `(due_at) WHERE status = 'pending'`.
             "schedule": 60.0,
         },
         "cleanup-expired-tokens": {
