@@ -3,8 +3,10 @@
 Раз в 60 секунд отрабатывает наступившие `pending`-задания
 (`checklist_notification_jobs.due_at <= now`) пачками по
 `DISPATCH_BATCH_SIZE`; каждая пачка — своя транзакция (уведомления и смена
-статуса задания коммитятся вместе). Логика — `services/checklist_notification.
-dispatch_due_jobs`; задача только режет работу на пачки и логирует итог.
+статуса задания коммитятся вместе), каждое задание внутри — свой SAVEPOINT
+(упавшее помечается `skipped/error`, остальные отрабатываются). Логика —
+`services/checklist_notification.dispatch_due_jobs`; задача только режет работу
+на пачки и логирует итог.
 Задания, просроченные из-за простоя воркера, отправляются при следующем
 прогоне, если условия отправки всё ещё выполнены.
 """
@@ -41,4 +43,5 @@ def dispatch_checklist_notifications() -> None:
             sent=totals.sent,
             skipped=totals.skipped,
             notifications=totals.notifications,
+            errors=totals.errors,
         )

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
@@ -45,6 +45,7 @@ from src.app.models.shift import Shift, ShiftStatus
 from src.app.models.subscription import Subscription
 from src.app.models.user import User
 from src.app.models.work_location import WorkLocation
+from src.app.services import checklist_notification
 from src.app.services.checklist_instance import (
     create_instances_for_shift,
     finalize_shift_checklists,
@@ -730,6 +731,89 @@ class TestDispatch:
         job.organization_id = lone_org.id
         await db_session.flush()
         assert await self._skipped(db_session, job) == "no_recipients"
+
+
+class TestDispatchIsolation:
+    """Сбой одного задания не останавливает пачку: каждое — в своём SAVEPOINT."""
+
+    SENT = ChecklistNotificationJobStatus.sent
+    SKIPPED = ChecklistNotificationJobStatus.skipped
+    PENDING = ChecklistNotificationJobStatus.pending
+
+    async def _three_jobs_second_fails(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> list[ChecklistNotificationJob]:
+        env = await _env(db_session)
+        shift = await _shift(db_session, env)
+        jobs = []
+        for minutes_ago, name in ((3, "Первый"), (2, "Второй"), (1, "Третий")):
+            instance = await _instance(db_session, shift, name=name)
+            jobs.append(
+                await _job(db_session, env, instance, due_at=NOW - timedelta(minutes=minutes_ago))
+            )
+
+        original = checklist_notification.reminder_text
+
+        def flaky_text(ctx: Any, checklist_name: str, now: datetime) -> tuple[str, str]:
+            if checklist_name == "Второй":
+                raise RuntimeError("сбой построения текста")
+            return original(ctx, checklist_name, now)
+
+        monkeypatch.setattr(checklist_notification, "reminder_text", flaky_text)
+        return jobs
+
+    async def _states(
+        self, db_session: AsyncSession, jobs: list[ChecklistNotificationJob]
+    ) -> list[tuple[ChecklistNotificationJobStatus, str | None, datetime | None]]:
+        # refresh: объекты, изменённые в откатившемся SAVEPOINT, истекли.
+        for job in jobs:
+            await db_session.refresh(job)
+        return [(job.status, job.skip_reason, job.processed_at) for job in jobs]
+
+    async def test_failing_job_marked_error_others_sent(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = await self._three_jobs_second_fails(db_session, monkeypatch)
+
+        stats = await _dispatch(db_session)
+        assert (stats.processed, stats.sent, stats.skipped, stats.errors) == (3, 2, 1, 1)
+        assert stats.notifications == 2
+        assert await self._states(db_session, jobs) == [
+            (self.SENT, None, NOW),
+            (self.SKIPPED, "error", NOW),
+            (self.SENT, None, NOW),
+        ]
+        titles = [n.title for n in await _notifications(db_session)]
+        assert sorted(titles) == ["Заполните чек-лист «Первый»", "Заполните чек-лист «Третий»"]
+
+        rerun = await _dispatch(db_session, NOW + timedelta(minutes=5))
+        assert rerun.processed == 0
+        assert len(await _notifications(db_session)) == 2
+
+    async def test_failing_job_stays_pending_when_mark_fails(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        jobs = await self._three_jobs_second_fails(db_session, monkeypatch)
+
+        def reject_error_mark(
+            mapper: Any, connection: Any, target: ChecklistNotificationJob
+        ) -> None:
+            if target.skip_reason == "error":
+                raise RuntimeError("сбой пометки")
+
+        event.listen(ChecklistNotificationJob, "before_update", reject_error_mark)
+        try:
+            stats = await _dispatch(db_session)
+        finally:
+            event.remove(ChecklistNotificationJob, "before_update", reject_error_mark)
+
+        assert (stats.processed, stats.sent, stats.skipped, stats.errors) == (3, 2, 0, 1)
+        assert await self._states(db_session, jobs) == [
+            (self.SENT, None, NOW),
+            (self.PENDING, None, None),
+            (self.SENT, None, NOW),
+        ]
+        assert len(await _notifications(db_session)) == 2
 
 
 class TestTexts:

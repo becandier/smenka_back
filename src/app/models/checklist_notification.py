@@ -65,6 +65,9 @@ class ChecklistNotificationSkipReason(enum.StrEnum):
     rule_deleted = "rule_deleted"
     org_inactive = "org_inactive"
     no_recipients = "no_recipients"
+    # Обработка задания упала с исключением: откачено только оно (свой SAVEPOINT),
+    # остальные задания пачки отработаны. Колонка VARCHAR — миграция не нужна.
+    error = "error"
 
 
 def _anchor_enum() -> Enum:

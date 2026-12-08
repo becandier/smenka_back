@@ -4,7 +4,8 @@
   `pending`-экземпляра, у шаблона которого есть правила, создаются задания-снимки
   (`checklist_notification_jobs`) со сроком `due_at` (`compute_due_at`).
 - R2 — `dispatch_due_jobs`: отработка наступивших заданий пачкой под
-  `FOR UPDATE SKIP LOCKED` (Celery Beat `dispatch_checklist_notifications`).
+  `FOR UPDATE SKIP LOCKED` (Celery Beat `dispatch_checklist_notifications`),
+  каждое задание — в своём SAVEPOINT (сбой одного не останавливает остальные).
 - R3 — `notify_shift_checklists_incomplete`: одно уведомление на смену каждому
   руководителю, когда обязательные экземпляры терминально перешли в `incomplete`.
 - R4 — `manager_user_ids`: owner + участники `admin` + `employee` с профилем,
@@ -17,6 +18,7 @@ sync-сессии, а async-путь финализации (`finalize_shift_che
 identity map, без второй реализации выбора получателей и текстов.
 """
 
+import traceback
 import uuid
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
@@ -391,12 +393,16 @@ class DispatchStats:
     sent: int = 0
     skipped: int = 0
     notifications: int = 0
+    # Задания, обработка которых упала с исключением (из них помеченные
+    # `skipped/error` входят и в `skipped`; непомеченные остались `pending`).
+    errors: int = 0
 
     def add(self, other: "DispatchStats") -> None:
         self.processed += other.processed
         self.sent += other.sent
         self.skipped += other.skipped
         self.notifications += other.notifications
+        self.errors += other.errors
 
 
 def _skip_reason(
@@ -433,8 +439,11 @@ def dispatch_due_jobs(
 
     Задания выбираются `FOR UPDATE SKIP LOCKED`: конкурентный воркер пропускает
     строки, которые уже обрабатываются, а после коммита они не `pending` и в
-    выборку не попадают. Уведомления и смена статуса задания — в транзакции
-    вызывающего (одна пачка — одна транзакция)."""
+    выборку не попадают. Пачка — одна транзакция вызывающего, но каждое задание
+    обрабатывается в своём SAVEPOINT: исключение откатывает только его
+    уведомления, задание помечается `skipped/error`, остальные задания пачки
+    отрабатываются. Иначе одно «отравленное» задание вечно стояло бы в голове
+    очереди и останавливало рассылку всем организациям."""
     now = now or datetime.now(UTC)
     jobs = list(
         session.execute(
@@ -471,32 +480,103 @@ def dispatch_due_jobs(
     lookup = _Lookup(session, shifts.values(), now)
 
     for job in jobs:
-        instance = instances.get(job.checklist_instance_id)
-        shift = shifts.get(instance.shift_id) if instance is not None else None
-        org = (
-            lookup.orgs.get(shift.organization_id)
-            if shift is not None and shift.organization_id is not None
-            else None
-        )
-        reason = _skip_reason(job, instance, shift, org, lookup)
-        sent = 0
-        if reason is None and instance is not None and shift is not None and org is not None:
-            sent = _send_job(session, job, instance, shift, org, lookup, now)
-            if sent == 0:
-                reason = ChecklistNotificationSkipReason.no_recipients
-
-        job.processed_at = now
-        if reason is None:
-            job.status = ChecklistNotificationJobStatus.sent
+        # Идентификаторы — до SAVEPOINT: после его отката изменённые в нём
+        # объекты истекают, а для лога и пометки нужны значения без загрузки.
+        job_id, org_id = job.id, job.organization_id
+        try:
+            with session.begin_nested():
+                sent = _process_job(session, job, instances, shifts, lookup, now)
+        except Exception as exc:
+            stats.errors += 1
+            logger.error(
+                "checklist_notification_job_failed",
+                job_id=str(job_id),
+                organization_id=str(org_id),
+                **_error_fields(exc),
+            )
+            if _mark_job_failed(session, job, now, job_id=job_id, org_id=org_id):
+                stats.skipped += 1
+            continue
+        if sent is None:
+            stats.skipped += 1
+        else:
             stats.sent += 1
             stats.notifications += sent
-        else:
-            job.status = ChecklistNotificationJobStatus.skipped
-            job.skip_reason = reason.value
-            stats.skipped += 1
 
     session.flush()
     return stats
+
+
+def _process_job(
+    session: Session,
+    job: ChecklistNotificationJob,
+    instances: dict[uuid.UUID, ChecklistInstance],
+    shifts: dict[uuid.UUID, Shift],
+    lookup: _Lookup,
+    now: datetime,
+) -> int | None:
+    """Отработать одно задание: отправить или пропустить с причиной. Возвращает
+    число созданных уведомлений, `None` — задание пропущено."""
+    instance = instances.get(job.checklist_instance_id)
+    shift = shifts.get(instance.shift_id) if instance is not None else None
+    org = (
+        lookup.orgs.get(shift.organization_id)
+        if shift is not None and shift.organization_id is not None
+        else None
+    )
+    reason = _skip_reason(job, instance, shift, org, lookup)
+    sent = 0
+    if reason is None and instance is not None and shift is not None and org is not None:
+        sent = _send_job(session, job, instance, shift, org, lookup, now)
+        if sent == 0:
+            reason = ChecklistNotificationSkipReason.no_recipients
+
+    job.processed_at = now
+    if reason is None:
+        job.status = ChecklistNotificationJobStatus.sent
+        return sent
+    job.status = ChecklistNotificationJobStatus.skipped
+    job.skip_reason = reason.value
+    return None
+
+
+def _mark_job_failed(
+    session: Session,
+    job: ChecklistNotificationJob,
+    now: datetime,
+    *,
+    job_id: uuid.UUID,
+    org_id: uuid.UUID,
+) -> bool:
+    """Пометить упавшее задание `skipped/error` в отдельном SAVEPOINT. Если и это
+    не удалось — задание остаётся `pending` (повторится следующим тиком), но
+    пачка продолжает обрабатываться. Идентификаторы для лога — от вызывающего:
+    объект после отката SAVEPOINT мог истечь, чтение его полей — запрос к БД."""
+    try:
+        with session.begin_nested():
+            job.status = ChecklistNotificationJobStatus.skipped
+            job.skip_reason = ChecklistNotificationSkipReason.error.value
+            job.processed_at = now
+    except Exception as exc:
+        logger.error(
+            "checklist_notification_job_mark_failed",
+            job_id=str(job_id),
+            organization_id=str(org_id),
+            **_error_fields(exc),
+        )
+        return False
+    return True
+
+
+def _error_fields(exc: Exception) -> dict[str, str]:
+    """Тип исключения и место, где оно возникло, — без текста сообщения: в нём
+    бывают параметры SQL с именами сотрудников и текстами уведомлений."""
+    fields = {"error_type": type(exc).__name__}
+    frames = traceback.extract_tb(exc.__traceback__)
+    if frames:
+        frame = frames[-1]
+        fields["error_at"] = f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}"
+    return fields
 
 
 def _send_job(
