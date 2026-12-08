@@ -55,7 +55,11 @@ logger = get_logger(__name__)
 
 # Раздел каталога доступа, право на который делает сотрудника «руководителем» (R4).
 MANAGERS_SECTION = "checklist_instances"
-DISPATCH_BATCH_SIZE = 500
+# Пачка рассылки: каждое задание — свой SAVEPOINT, а больше 64 подтранзакций в
+# одной транзакции переполняют кэш subxid в снапшотах PostgreSQL (suboverflow —
+# деградация чтения у всех сессий). Пропускная способность — за счёт числа пачек
+# за тик (`tasks/checklist_notifications.DISPATCH_MAX_BATCHES`).
+DISPATCH_BATCH_SIZE = 64
 _TITLE_MAX_LENGTH = 255  # notifications.title VARCHAR(255)
 
 
@@ -294,6 +298,11 @@ class _Lookup:
             return True
         return compute_effective_status(sub, self._now) not in READ_ONLY_STATUSES
 
+    def is_member(self, org_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        """Пользователь — участник организации сейчас (членство удаляется строкой,
+        owner участником не бывает и орг-смен не начинает)."""
+        return (org_id, user_id) in self._members
+
     def managers(self, org: Organization, *, exclude_user_id: uuid.UUID) -> list[uuid.UUID]:
         if org.id not in self._managers:
             self._managers[org.id] = manager_user_ids(self._session, org)
@@ -412,7 +421,8 @@ def _skip_reason(
     org: Organization | None,
     lookup: _Lookup,
 ) -> ChecklistNotificationSkipReason | None:
-    """Причина пропуска в порядке ТЗ (R2) или `None` — задание отправляется."""
+    """Причина пропуска в порядке ТЗ (R2) или `None` — задание отправляется.
+    `not_member` — последним и только для напоминания сотруднику."""
     if job.rule_id is None:
         return ChecklistNotificationSkipReason.rule_deleted
     if instance is not None and instance.status == ChecklistInstanceStatus.completed:
@@ -426,6 +436,10 @@ def _skip_reason(
         return ChecklistNotificationSkipReason.shift_finished
     if org is None or not lookup.org_active(org):
         return ChecklistNotificationSkipReason.org_inactive
+    if job.recipient == ChecklistNotificationRecipient.employee and not lookup.is_member(
+        org.id, shift.user_id
+    ):
+        return ChecklistNotificationSkipReason.not_member
     return None
 
 
@@ -690,3 +704,42 @@ def notify_shift_checklists_incomplete(
         checklists=len(ordered),
     )
     return count
+
+
+def notify_shift_checklists_incomplete_safely(
+    session: Session,
+    shift_id: uuid.UUID,
+    instances: Collection[FinalizedInstance],
+    *,
+    finished_at: datetime | None = None,
+    now: datetime | None = None,
+) -> int:
+    """R3 в своём SAVEPOINT — точка вызова для всех путей закрытия смены.
+
+    Уведомление вторично к закрытию: исключение в R3 откатывает только его
+    (SAVEPOINT), пишется `checklist_incomplete_notify_failed`, а закрытие смены
+    и финализация чек-листов проходят. Без изоляции сбой валил бы `finish_shift`
+    (500 сотруднику) и откатывал Beat-авто-финиш и финализацию окна дозаполнения
+    по всей платформе каждую минуту. Async-путь вызывает эту функцию через
+    `AsyncSession.run_sync`."""
+    if not instances:
+        return 0
+    # Отложенные изменения вызывающего — до SAVEPOINT и вне перехвата: их сбой —
+    # сбой основной операции, а не уведомления.
+    session.flush()
+    organization_id: uuid.UUID | None = None
+    try:
+        with session.begin_nested():
+            shift = session.get(Shift, shift_id)
+            organization_id = shift.organization_id if shift is not None else None
+            return notify_shift_checklists_incomplete(
+                session, shift_id, instances, finished_at=finished_at, now=now
+            )
+    except Exception as exc:
+        logger.error(
+            "checklist_incomplete_notify_failed",
+            shift_id=str(shift_id),
+            organization_id=str(organization_id) if organization_id is not None else None,
+            **_error_fields(exc),
+        )
+        return 0

@@ -42,6 +42,10 @@ job_status_enum = postgresql.ENUM(
 
 
 def upgrade() -> None:
+    # Не висеть за чужими блокировками на `checklist_templates`/`checklist_instances`/
+    # `organizations` (FK) и `organization_settings` (ADD COLUMN): при занятой
+    # таблице миграция падает через 5 с, а не держит очередь запросов за собой.
+    op.execute("SET LOCAL lock_timeout = '5s'")
     bind = op.get_bind()
     anchor_enum.create(bind, checkfirst=True)
     recipient_enum.create(bind, checkfirst=True)
@@ -108,6 +112,11 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
+        "ix_checklist_notification_jobs_organization_id",
+        "checklist_notification_jobs",
+        ["organization_id"],
+    )
+    op.create_index(
         "ix_checklist_notification_jobs_checklist_instance_id",
         "checklist_notification_jobs",
         ["checklist_instance_id"],
@@ -159,6 +168,10 @@ def downgrade() -> None:
     )
     op.drop_index(
         "ix_checklist_notification_jobs_checklist_instance_id",
+        table_name="checklist_notification_jobs",
+    )
+    op.drop_index(
+        "ix_checklist_notification_jobs_organization_id",
         table_name="checklist_notification_jobs",
     )
     op.drop_table("checklist_notification_jobs")

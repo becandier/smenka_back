@@ -65,6 +65,10 @@ class ChecklistNotificationSkipReason(enum.StrEnum):
     rule_deleted = "rule_deleted"
     org_inactive = "org_inactive"
     no_recipients = "no_recipients"
+    # Только для `recipient=employee`: сотрудник смены больше не участник
+    # организации (удалён) — напоминание ему не нужно; руководителям по такой
+    # смене слать можно.
+    not_member = "not_member"
     # Обработка задания упала с исключением: откачено только оно (свой SAVEPOINT),
     # остальные задания пачки отработаны. Колонка VARCHAR — миграция не нужна.
     error = "error"
@@ -155,6 +159,8 @@ class ChecklistNotificationJob(Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("organizations.id", ondelete="CASCADE"),
+        # Под `ON DELETE CASCADE` при удалении организации.
+        index=True,
     )
     checklist_instance_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

@@ -1,8 +1,9 @@
 # tests/test_tasks.py
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -2238,6 +2239,203 @@ class TestChecklistNotificationTasks:
             .all()
         )
         assert [n.user_id for n in notifications] == [owner_id]
+
+
+class TestChecklistNotificationTaskIsolation:
+    """Сбой R3 по одной смене не откатывает Beat-авто-финиш и финализацию окна
+    дозаполнения остальных смен общей транзакции задачи; рассылка разбирает
+    очередь больше одной пачки за запуск."""
+
+    @staticmethod
+    def _break_text_for(monkeypatch: pytest.MonkeyPatch, shift_id: uuid.UUID) -> None:
+        from src.app.services import checklist_notification
+
+        original = checklist_notification.incomplete_text
+
+        def broken(
+            ctx: Any, names: Sequence[str], finished_at: datetime | None, now: datetime
+        ) -> tuple[str, str]:
+            if ctx.shift.id == shift_id:
+                raise RuntimeError("сбой построения текста")
+            return original(ctx, names, finished_at, now)
+
+        monkeypatch.setattr(checklist_notification, "incomplete_text", broken)
+
+    async def _org(
+        self, db_session: AsyncSession, *, grace_minutes: int
+    ) -> tuple[uuid.UUID, uuid.UUID]:
+        """(org_id, employee_id); владелец — единственный руководитель."""
+        owner = _make_user()
+        employee = _make_user()
+        db_session.add_all([owner, employee])
+        await db_session.flush()
+        org = _make_org(owner_id=owner.id)
+        db_session.add(org)
+        await db_session.flush()
+        db_session.add(
+            OrganizationSettings(
+                id=uuid.uuid4(), organization_id=org.id, checklist_grace_minutes=grace_minutes
+            )
+        )
+        db_session.add(
+            OrganizationMember(
+                organization_id=org.id, user_id=employee.id, role=MemberRole.employee
+            )
+        )
+        await db_session.flush()
+        return org.id, employee.id
+
+    async def _state(
+        self, db_session: AsyncSession, shift_ids: list[uuid.UUID]
+    ) -> tuple[set[ShiftStatus], set[ChecklistInstanceStatus], set[str]]:
+        db_session.expire_all()
+        shift_statuses = set(
+            (await db_session.execute(select(Shift.status).where(Shift.id.in_(shift_ids))))
+            .scalars()
+            .all()
+        )
+        instance_statuses = set(
+            (
+                await db_session.execute(
+                    select(ChecklistInstance.status).where(
+                        ChecklistInstance.shift_id.in_(shift_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        notified = {
+            str((n.payload or {}).get("shift_id"))
+            for n in (
+                await db_session.execute(
+                    select(Notification).where(Notification.type == "checklist_incomplete")
+                )
+            )
+            .scalars()
+            .all()
+        }
+        return shift_statuses, instance_statuses, notified
+
+    async def test_auto_finish_continues_when_notification_fails(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        org_id, employee_id = await self._org(db_session, grace_minutes=0)
+        now = datetime.now(UTC)
+        shift_ids = [uuid.uuid4(), uuid.uuid4()]
+        for shift_id in shift_ids:
+            db_session.add(
+                Shift(
+                    id=shift_id,
+                    user_id=employee_id,
+                    organization_id=org_id,
+                    started_at=now - timedelta(hours=2),
+                    status=ShiftStatus.active,
+                    scheduled_start_at=now - timedelta(hours=2),
+                    scheduled_end_at=now - timedelta(minutes=5),
+                )
+            )
+        await db_session.flush()
+        db_session.add_all([_make_pending_required_instance(sid) for sid in shift_ids])
+        await db_session.commit()
+        self._break_text_for(monkeypatch, shift_ids[0])
+
+        with patch("src.app.tasks.shifts.get_sync_session", get_sync_test_session):
+            auto_finish_stale_shifts()
+
+        shift_statuses, instance_statuses, notified = await self._state(db_session, shift_ids)
+        assert shift_statuses == {ShiftStatus.finished}
+        assert instance_statuses == {ChecklistInstanceStatus.incomplete}
+        assert notified == {str(shift_ids[1])}
+
+    async def test_grace_finalization_continues_when_notification_fails(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        org_id, employee_id = await self._org(db_session, grace_minutes=30)
+        now = datetime.now(UTC)
+        shift_ids = [uuid.uuid4(), uuid.uuid4()]
+        for shift_id in shift_ids:
+            db_session.add(
+                Shift(
+                    id=shift_id,
+                    user_id=employee_id,
+                    organization_id=org_id,
+                    started_at=now - timedelta(hours=2),
+                    status=ShiftStatus.finished,
+                    finished_at=now - timedelta(minutes=31),
+                    has_incomplete_required_checklists=True,
+                )
+            )
+        await db_session.flush()
+        db_session.add_all([_make_pending_required_instance(sid) for sid in shift_ids])
+        await db_session.commit()
+        self._break_text_for(monkeypatch, shift_ids[0])
+
+        with patch("src.app.tasks.shifts.get_sync_session", get_sync_test_session):
+            finalize_expired_checklist_grace_periods()
+
+        _, instance_statuses, notified = await self._state(db_session, shift_ids)
+        assert instance_statuses == {ChecklistInstanceStatus.incomplete}
+        assert notified == {str(shift_ids[1])}
+
+    async def test_dispatch_drains_more_than_one_batch_per_run(
+        self, db_session: AsyncSession
+    ) -> None:
+        org_id, employee_id = await self._org(db_session, grace_minutes=30)
+        shift_id = uuid.uuid4()
+        db_session.add(
+            Shift(
+                id=shift_id,
+                user_id=employee_id,
+                organization_id=org_id,
+                started_at=datetime.now(UTC) - timedelta(hours=2),
+                status=ShiftStatus.active,
+            )
+        )
+        await db_session.flush()
+        instance = _make_pending_required_instance(shift_id)
+        db_session.add(instance)
+        await db_session.flush()
+        # rule_id = NULL: частичный UNIQUE (instance, rule) их не ограничивает,
+        # каждое отрабатывается как `skipped/rule_deleted` — проверяем только
+        # нарезку на пачки.
+        job_ids = [uuid.uuid4() for _ in range(5)]
+        db_session.add_all(
+            [
+                ChecklistNotificationJob(
+                    id=job_id,
+                    organization_id=org_id,
+                    checklist_instance_id=instance.id,
+                    rule_id=None,
+                    recipient=ChecklistNotificationRecipient.employee,
+                    anchor=ChecklistNotificationAnchor.after_start,
+                    offset_minutes=60,
+                    due_at=datetime.now(UTC) - timedelta(hours=3),
+                )
+                for job_id in job_ids
+            ]
+        )
+        await db_session.commit()
+
+        with (
+            patch("src.app.tasks.checklist_notifications.get_sync_session", get_sync_test_session),
+            patch("src.app.tasks.checklist_notifications.DISPATCH_BATCH_SIZE", 2),
+        ):
+            dispatch_checklist_notifications()
+
+        db_session.expire_all()
+        statuses = (
+            (
+                await db_session.execute(
+                    select(ChecklistNotificationJob.status).where(
+                        ChecklistNotificationJob.id.in_(job_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(statuses) == [ChecklistNotificationJobStatus.skipped] * 5
 
 
 def test_dispatch_checklist_notifications_registered_in_beat_schedule() -> None:

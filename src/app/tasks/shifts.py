@@ -18,7 +18,7 @@ from src.app.models.shift import Shift, ShiftFinishReason, ShiftStatus
 from src.app.services import audit as audit_service
 from src.app.services.checklist_notification import (
     FinalizedInstance,
-    notify_shift_checklists_incomplete,
+    notify_shift_checklists_incomplete_safely,
 )
 
 logger = get_logger(__name__)
@@ -69,7 +69,11 @@ def _finalize_shift_checklists_sync(
     finalized = [FinalizedInstance(*row) for row in result.tuples().all()]
     has_incomplete = _has_live_incomplete_required_sync(session, shift_id)
     if finalized:
-        notify_shift_checklists_incomplete(session, shift_id, finalized, finished_at=finished_at)
+        # Свой SAVEPOINT: сбой уведомления не откатывает авто-финиш и финализацию
+        # остальных смен общей транзакции задачи.
+        notify_shift_checklists_incomplete_safely(
+            session, shift_id, finalized, finished_at=finished_at
+        )
     return has_incomplete
 
 

@@ -16,6 +16,12 @@
 - [x] Дополнение аналитика (по итогам admin-трека): `organization_id` в `NotificationOut` (лента и `POST /notifications/{id}/read`), тест в `tests/test_notifications.py`
 - [x] Правка по перекрёстному ревью: явный `null` в NOT NULL полях `PATCH .../settings` → `422 VALIDATION_ERROR` вместо 500 (было и до фичи для всех булевых/целых полей); тесты в `tests/test_organization_settings.py`
 - [x] Решение аналитика: изоляция сбоев рассылки — каждое задание в своём SAVEPOINT, упавшее → `skipped/error` (не удалась пометка — остаётся `pending`), остальные задания пачки отрабатываются
+- [x] Решения аналитика по независимому ревью:
+  - R3 изолирован SAVEPOINT во всех путях (`notify_shift_checklists_incomplete_safely`);
+  - `lock_timeout = '5s'` и индекс `organization_id` в миграции;
+  - пачка рассылки 64, а за запуск 50 пачек;
+  - пропуск `not_member` для напоминания сотруднику;
+  - известные ограничения записаны в ARCHITECTURE.
 - [x] Тесты `tests/test_checklist_notification_rules.py`, `tests/test_checklist_notifications.py`, Celery-обёртки в `tests/test_tasks.py`
 - [x] `docs/openapi.json` — `TemplateCreate`/`TemplateUpdate`/`OrganizationSettingsUpdate`, компонент `ChecklistNotificationRuleInput` и enum-компоненты — точечно
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)

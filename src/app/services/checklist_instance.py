@@ -32,7 +32,7 @@ from src.app.services.checklist_assignment import _compute_effective
 from src.app.services.checklist_location import get_location_ids_for_templates, matches_location
 from src.app.services.checklist_notification import (
     FinalizedInstance,
-    notify_shift_checklists_incomplete,
+    notify_shift_checklists_incomplete_safely,
     schedule_jobs_for_instances,
 )
 from src.app.services.checklist_template import ChecklistError
@@ -897,7 +897,8 @@ async def finalize_shift_checklists(
 
     checklist_notifications R3: экземпляры, которые перевёл в `incomplete` именно
     этот вызов (`RETURNING`), уходят руководителям одним уведомлением на смену.
-    Повторный вызов ничего не переводит — дубля нет. Выбор получателей и текст —
+    Повторный вызов ничего не переводит — дубля нет. Сбой уведомления изолирован
+    SAVEPOINT и завершение смены не роняет. Выбор получателей и текст —
     общая sync-реализация, та же, что у Celery-пути (`run_sync`).
     """
     result = await session.execute(
@@ -922,7 +923,10 @@ async def finalize_shift_checklists(
     await session.flush()
     if finalized:
         await session.run_sync(
-            notify_shift_checklists_incomplete, shift_id, finalized, finished_at=finished_at
+            notify_shift_checklists_incomplete_safely,
+            shift_id,
+            finalized,
+            finished_at=finished_at,
         )
     return has_incomplete
 

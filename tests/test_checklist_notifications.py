@@ -733,6 +733,29 @@ class TestDispatch:
         assert await self._skipped(db_session, job) == "no_recipients"
 
 
+class TestDispatchNotMember:
+    """Сотрудник смены удалён из организации: напоминание ему не шлём
+    (`not_member`), эскалация руководителям по той же смене уходит."""
+
+    async def test_employee_reminder_skipped_managers_sent(self, db_session: AsyncSession) -> None:
+        env = await _env(db_session)
+        shift = await _shift(db_session, env)
+        instance = await _instance(db_session, shift)
+        reminder = await _job(db_session, env, instance, recipient=EMPLOYEE)
+        overdue = await _job(db_session, env, instance, recipient=MANAGERS)
+        await db_session.delete(env.member)
+        await db_session.flush()
+
+        stats = await _dispatch(db_session)
+        assert (stats.processed, stats.sent, stats.skipped) == (2, 1, 1)
+        assert reminder.status == ChecklistNotificationJobStatus.skipped
+        assert reminder.skip_reason == "not_member"
+        assert overdue.status == ChecklistNotificationJobStatus.sent
+        notifications = await _notifications(db_session)
+        assert {n.type for n in notifications} == {"checklist_overdue"}
+        assert {n.user_id for n in notifications} == {env.owner.id, env.admin.id}
+
+
 class TestDispatchIsolation:
     """Сбой одного задания не останавливает пачку: каждое — в своём SAVEPOINT."""
 
@@ -983,3 +1006,64 @@ class TestIncompleteOnClose:
         await _instance(db_session, shift)
         await db_session.run_sync(_finalize_shift_checklists_sync, shift.id)
         assert {n.user_id for n in await _notifications(db_session)} == {env.owner.id}
+
+
+class TestIncompleteIsolation:
+    """Сбой R3 не роняет закрытие смены: уведомление — в своём SAVEPOINT,
+    теряется только оно."""
+
+    @staticmethod
+    def _break_text(
+        monkeypatch: pytest.MonkeyPatch, *, shift_ids: set[uuid.UUID] | None = None
+    ) -> None:
+        original = checklist_notification.incomplete_text
+
+        def broken(
+            ctx: Any, names: Sequence[str], finished_at: datetime | None, now: datetime
+        ) -> tuple[str, str]:
+            if shift_ids is None or ctx.shift.id in shift_ids:
+                raise RuntimeError("сбой построения текста")
+            return original(ctx, names, finished_at, now)
+
+        monkeypatch.setattr(checklist_notification, "incomplete_text", broken)
+
+    async def test_finish_shift_succeeds_when_notification_fails(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = await _env(db_session)  # checklist_grace_minutes = 0 — финализация сразу
+        shift = await _shift(db_session, env, started_at=datetime.now(UTC) - timedelta(hours=2))
+        instance = await _instance(db_session, shift)
+        self._break_text(monkeypatch)
+
+        finished = await finish_shift(db_session, shift.id, env.employee.id)
+        assert finished.status == ShiftStatus.finished
+        assert finished.finished_at is not None
+        assert finished.has_incomplete_required_checklists is True
+        await db_session.refresh(instance)
+        assert instance.status == ChecklistInstanceStatus.incomplete
+        assert await _notifications(db_session) == []
+
+    async def test_sync_finalization_continues_after_failure(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = await _env(db_session)
+        shifts = [
+            await _shift(
+                db_session,
+                env,
+                status=ShiftStatus.finished,
+                finished_at=NOW - timedelta(minutes=40),
+            )
+            for _ in range(2)
+        ]
+        instances = [await _instance(db_session, shift) for shift in shifts]
+        self._break_text(monkeypatch, shift_ids={shifts[0].id})
+
+        for shift in shifts:
+            assert await db_session.run_sync(_finalize_shift_checklists_sync, shift.id) is True
+        for instance in instances:
+            await db_session.refresh(instance)
+            assert instance.status == ChecklistInstanceStatus.incomplete
+        notifications = await _notifications(db_session, "checklist_incomplete")
+        assert {n.user_id for n in notifications} == {env.owner.id, env.admin.id}
+        assert {(n.payload or {}).get("shift_id") for n in notifications} == {str(shifts[1].id)}

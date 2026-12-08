@@ -428,14 +428,19 @@ position}]` по `position`.
 NULL`).
 
 **R2 — отправка** (`dispatch_due_jobs` + Beat `dispatch_checklist_notifications`,
-60 с). Пачка ≤500 `pending`-заданий с `due_at <= now` (частичный индекс
+60 с). Пачка ≤64 `pending`-заданий с `due_at <= now` (частичный индекс
 `ix_checklist_notification_jobs_pending_due_at`) под `FOR UPDATE SKIP LOCKED`,
-одна пачка — одна транзакция (уведомления + статус задания), до 20 пачек за
-запуск. Причины пропуска по порядку: `rule_deleted` (`rule_id IS NULL`) →
+одна пачка — одна транзакция (уведомления + статус задания), до 50 пачек за
+запуск — 3200 заданий за тик, очередь после часов простоя разбирается за несколько
+тиков. Пачка 64, а не больше: каждое задание — свой SAVEPOINT, а свыше 64
+подтранзакций в транзакции PostgreSQL переполняет кэш subxid в снапшотах
+(suboverflow — замедление чтения во всех сессиях). Причины пропуска по порядку: `rule_deleted` (`rule_id IS NULL`) →
 `completed` → `shift_finished` (смена `finished`, в т.ч. в окне дозаполнения, или
 `is_deleted`) → `org_inactive` (организация удалена или эффективный статус
 подписки в `READ_ONLY_STATUSES`; нет строки подписки — активна, как
-`require_active_subscription`) → отправка: `employee` → `checklist_reminder`
+`require_active_subscription`) → `not_member` (только `recipient=employee`:
+пользователь смены больше не участник организации — членство удалено; эскалация
+руководителям по такой смене уходит) → отправка: `employee` → `checklist_reminder`
 пользователю смены, `managers` → `checklist_overdue` каждому руководителю, нет
 руководителей → `no_recipients`. Обработанное задание получает `processed_at` и
 больше в выборку не попадает. **Изоляция сбоев:** каждое задание пачки — свой
@@ -457,7 +462,12 @@ SAVEPOINT (`begin_nested`); исключение откатывает тольк
 руководителю со списком названий (по `created_at`). Условия: `checklist_incomplete_
 notify` (нет строки настроек — `true`) и активная организация. Момент закрытия для
 текста передаётся явно (`finished_at`), потому что финализация идёт до записи
-`shift.finished_at`.
+`shift.finished_at`. **Изоляция:** все пути вызывают R3 через
+`notify_shift_checklists_incomplete_safely` — свой SAVEPOINT и `except Exception` с
+логом `checklist_incomplete_notify_failed` (`shift_id`, `organization_id`, тип и
+место исключения, без текста). Сбой теряет только уведомление: `finish_shift` не
+отдаёт 500, а Beat-авто-финиш и финализация окна дозаполнения не откатываются для
+остальных смен своей транзакции. Async-путь вызывает обёртку через `run_sync`.
 
 **R4 — руководители** (`manager_user_ids`): owner + участники `admin` + `employee` с
 живым профилем, где `checklist_instances` не ниже `view` (`profile_permissions` +
@@ -480,6 +490,21 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 была и раньше, поле только добавлено. Админке оно нужно для метки организации и
 переключения при переходе: у `shift_manual_changed`/`payroll_adjustment_changed`
 организации в `payload` нет. Мобилка поле игнорирует.
+
+**Миграция `e1f2a3b4c5d6`** начинается с `SET LOCAL lock_timeout = '5s'`: при занятых
+`checklist_templates`/`checklist_instances`/`organizations`/`organization_settings`
+она падает через 5 с, а не выстраивает очередь запросов за своей блокировкой.
+
+**Известные ограничения.**
+- Правка `started_at` открытой смены админом не пересчитывает `due_at` уже
+  созданных заданий: срок считается один раз, на старте смены.
+- Ретенции для `checklist_notification_jobs` пока нет — обработанные задания
+  копятся; удаляются только каскадом вместе с экземпляром или организацией.
+- R3 в Beat-задачах авто-финиша и финализации окна — SAVEPOINT на каждую смену в
+  одной транзакции задачи. Если за тик закрывается больше 64 смен с невыполненными
+  чек-листами, транзакция на время прогона уходит в suboverflow. Это
+  кратковременная деградация чтения, не ошибка. Решается нарезкой этих задач на
+  пачки, если упрёмся.
 
 ## Модели (SQLAlchemy)
 
@@ -518,7 +543,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | `ChecklistInstanceItem` | `checklist_instance_items` | Заполненный пункт (is_completed, comment, completed_at, change_count, **photo_requirement**/**photo_source** — снимок настроек фото на старте смены) |
 | `ChecklistItemPhoto` | `checklist_item_photos` | Фото-подтверждение пункта-экземпляра (instance_item_id→CASCADE индекс, file_id→`files.id` CASCADE **UNIQUE**, captured_at, latitude/longitude double precision nullable — антифрод-метка, position, created_at). Один файл = одна привязка |
 | `ChecklistNotificationRule` | `checklist_notification_rules` | Правило уведомления шаблона (`checklist_notifications`): template_id→`checklist_templates` CASCADE indexed, `anchor` enum `checklist_notification_anchor` (`after_start`/`before_end`), `offset_minutes` int CHECK 1–1440, `recipient` enum `checklist_notification_recipient` (`employee`/`managers`), `position`, created_at/updated_at. UNIQUE `(template_id, anchor, offset_minutes, recipient)` DEFERRABLE INITIALLY DEFERRED; лимит 5 на шаблон — в сервисе |
-| `ChecklistNotificationJob` | `checklist_notification_jobs` | Задание-снимок правила по экземпляру (`checklist_notifications`): organization_id→CASCADE, checklist_instance_id→CASCADE indexed, rule_id nullable→`checklist_notification_rules` SET NULL indexed (`NULL` = правило удалено), снимок `recipient`/`anchor`/`offset_minutes`, `due_at`, `status` enum `checklist_notification_job_status` (`pending`/`sent`/`skipped`, default `pending`), `skip_reason` VARCHAR(32) nullable (`completed`/`shift_finished`/`rule_deleted`/`org_inactive`/`no_recipients`/`error` — обработка упала с исключением), `processed_at`. Частичные индексы `(due_at) WHERE status='pending'` и UNIQUE `(checklist_instance_id, rule_id) WHERE rule_id IS NOT NULL` |
+| `ChecklistNotificationJob` | `checklist_notification_jobs` | Задание-снимок правила по экземпляру (`checklist_notifications`): organization_id→CASCADE indexed, checklist_instance_id→CASCADE indexed, rule_id nullable→`checklist_notification_rules` SET NULL indexed (`NULL` = правило удалено), снимок `recipient`/`anchor`/`offset_minutes`, `due_at`, `status` enum `checklist_notification_job_status` (`pending`/`sent`/`skipped`, default `pending`), `skip_reason` VARCHAR(32) nullable (`completed`/`shift_finished`/`rule_deleted`/`org_inactive`/`not_member` — только для `employee`/`no_recipients`/`error` — обработка упала с исключением), `processed_at`. Частичные индексы `(due_at) WHERE status='pending'` и UNIQUE `(checklist_instance_id, rule_id) WHERE rule_id IS NOT NULL` |
 | `AuditLog` | `audit_logs` | Append-only журнал чувствительных действий (organization_id NULL→CASCADE, actor_user_id NULL→SET NULL, action, resource_type, resource_id, summary jsonb, ip_address, created_at). Системные авто-действия Celery — `actor_user_id = null`. Индексы `(organization_id, created_at DESC)`, `(actor_user_id)`, `(action)` |
 | `File` | `files` | Чистый реестр блобов в S3 (storage_key UNIQUE, bucket, category enum-строка VARCHAR32, original_filename, content_type по реальному MIME, size_bytes, checksum_sha256 nullable, is_attached, organization_id NULL→CASCADE, owner_user_id→CASCADE, created/updated_at, **purged_at nullable timestamptz** — checklist_photo_retention: момент удаления ОБЪЕКТА из S3 по сроку хранения, `NULL`=объект на месте, строка `files` переживает удаление объекта). Привязка — FK со стороны фичи-потребителя (НЕ полиморфизм). Индексы `category`, `organization_id`, `owner_user_id`, `(is_attached, created_at)` (очистка сирот), частичный `ix_files_retention_candidates(category, created_at) WHERE purged_at IS NULL AND is_attached=true` (кандидаты `purge_expired_files` — **storage_housekeeping** расширил задачу с одного правила `checklist_photo` до трёх: `checklist_photo`/`shift_geo_photo`/`deleted_organization`, схема `files` не менялась). Enum `FileCategory`: checklist_photo/knowledge_base/avatar/**shift_geo_photo**/other (колонка — обычный VARCHAR(32) без CHECK, новая категория миграции не требует) |
 | `KnowledgeNode` | `knowledge_nodes` | Узел дерева базы знаний (org_id→CASCADE, parent_id self-ref nullable→CASCADE — бесконечная вложенность, kind section/page VARCHAR16, title, icon nullable, position int, all_members bool — тумблер «видно всем», content jsonb nullable — блоки только для page, schema_version smallint=1, created_by→users SET NULL, created/updated_at). Индексы `(organization_id)`, `(parent_id)`, `(organization_id, parent_id, position)`. Только организационный режим |
@@ -993,7 +1018,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | `tasks/shifts.py` | `auto_finish_stale_shifts` — org-смены с просроченным `scheduled_end_at` по графику (work_schedules, R4; персональные смены больше НЕ авто-завершаются), `finished_at=scheduled_end_at`, `finish_reason=auto_schedule` (+ аудит `shift.auto_finish`, actor=null) | Каждые 60 сек |
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
 | `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
-| `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 500 под `FOR UPDATE SKIP LOCKED` (до 20 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
+| `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
 | `tasks/cleanup.py` | `purge_expired_files` — **storage_housekeeping** (заменяет `purge_expired_checklist_photos`): удаляет ОБЪЕКТ S3 (не строку) по трём правилам ПО ОЧЕРЕДИ, каждое со своим счётчиком в логе `files_purged` — `checklist_photo` (`created_at < now − CHECKLIST_PHOTO_RETENTION_DAYS`), `shift_geo_photo` (`created_at < now − SHIFT_GEO_PHOTO_RETENTION_DAYS`, фото старта смены без геопроверки — лицо сотрудника), `deleted_organization` (любая категория, `organization_id` организации с `is_deleted=true AND deleted_at < now − DELETED_ORG_FILE_RETENTION_DAYS`); общий инвариант кандидатов — `is_attached=true AND purged_at IS NULL`. Файл, подходящий под несколько правил, обрабатывается первым же (повторно не выбирается — `purged_at` уже стоит). Каждое правило — свой батч-цикл (до 20×500, `FOR UPDATE SKIP LOCKED`, commit после батча); `retention_days<=0` пропускает правило целиком; `StorageError` в батче останавливает ТОЛЬКО своё правило, остальные продолжают в этом же запуске | Ежедневно 02:00 UTC |
