@@ -25,6 +25,7 @@ import enum
 import json
 import traceback
 import uuid
+import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -190,14 +191,23 @@ def build_data(notification: Notification) -> dict[str, str]:
 
 
 def build_message(token: str, data: dict[str, str]) -> Any:
-    """Только data, без блока `notification`: показывать ли push, решает клиент."""
-    return messaging.Message(
-        token=token,
-        data=data,
-        webpush=messaging.WebpushConfig(
-            headers={"TTL": str(PUSH_TTL_SECONDS), "Urgency": "high"},
-        ),
-    )
+    """Только data, без блока `notification`: показывать ли push, решает клиент.
+
+    Адресация — `token` (registration token из `getToken`). В firebase-admin 7.8
+    `Message.token` помечен устаревшим в пользу `fid` (Firebase Installation ID), но
+    FID-регистрация клиентов вне scope `web_push`, а HTTP v1 по-прежнему принимает
+    `token`. Предупреждение глушится точечно, чтобы не засорять логи воркера."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="Message.token is deprecated", category=DeprecationWarning
+        )
+        return messaging.Message(
+            token=token,
+            data=data,
+            webpush=messaging.WebpushConfig(
+                headers={"TTL": str(PUSH_TTL_SECONDS), "Urgency": "high"},
+            ),
+        )
 
 
 def _deliveries_for(notification: Notification, devices: Iterable[PushDevice]) -> list[Delivery]:

@@ -166,17 +166,26 @@ async def _notification(
     return notification
 
 
+# `populate_existing` перечитывает строку, не истекая остальные объекты сессии:
+# после `expire_all()` обращение к их полям в async-тесте — ленивая загрузка вне
+# greenlet (MissingGreenlet).
 async def _reload_notification(session: AsyncSession, notification_id: uuid.UUID) -> Notification:
-    session.expire_all()
     return (
-        await session.execute(select(Notification).where(Notification.id == notification_id))
+        await session.execute(
+            select(Notification)
+            .where(Notification.id == notification_id)
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one()
 
 
 async def _reload_device(session: AsyncSession, device_id: uuid.UUID) -> PushDevice | None:
-    session.expire_all()
     return (
-        await session.execute(select(PushDevice).where(PushDevice.id == device_id))
+        await session.execute(
+            select(PushDevice)
+            .where(PushDevice.id == device_id)
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
 
 

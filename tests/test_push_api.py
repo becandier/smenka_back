@@ -49,9 +49,16 @@ def _bearer(tokens: dict[str, str]) -> dict[str, str]:
 
 
 async def _devices(session: AsyncSession) -> list[PushDevice]:
-    session.expire_all()
+    # `populate_existing`, а не `expire_all()`: остальные объекты сессии (пользователи)
+    # не истекают, и обращение к их полям не уходит в ленивую загрузку вне greenlet.
     return list(
-        (await session.execute(select(PushDevice).order_by(PushDevice.created_at))).scalars()
+        (
+            await session.execute(
+                select(PushDevice)
+                .order_by(PushDevice.created_at)
+                .execution_options(populate_existing=True)
+            )
+        ).scalars()
     )
 
 
@@ -222,6 +229,7 @@ class TestRegisterDevice:
         verified_user: User,
         db_session: AsyncSession,
     ):
+        first_user_id = verified_user.id
         first = await _register(client, auth_headers)
         device = (await _devices(db_session))[0]
         device.last_success_at = datetime.now(UTC)
@@ -229,13 +237,14 @@ class TestRegisterDevice:
         await db_session.commit()
 
         other = await _make_user(db_session, "other@example.com")
+        other_id = other.id
         other_headers = _bearer(await _login(client, "other@example.com"))
         moved = await _register(client, other_headers, app="admin")
 
         assert moved["id"] == first["id"]
         [device] = await _devices(db_session)
-        assert device.user_id == other.id
-        assert device.user_id != verified_user.id
+        assert device.user_id == other_id
+        assert device.user_id != first_user_id
         assert device.app == PushApp.admin
         assert device.last_success_at is None
         assert device.failure_count == 0
@@ -517,12 +526,16 @@ class TestNotificationPushStatusDefault:
             ],
         )
         await db_session.commit()
+        assert single.push_status == NotificationPushStatus.pending
+        assert bulk[0].push_status == NotificationPushStatus.pending
         db_session.expire_all()
-        statuses = (
+        rows = (
             await db_session.execute(
-                select(Notification.push_status, func.count()).group_by(Notification.push_status)
+                select(
+                    Notification.push_status,
+                    func.count(),
+                    func.count(Notification.push_processed_at),
+                ).group_by(Notification.push_status)
             )
         ).all()
-        assert statuses == [(NotificationPushStatus.pending, 2)]
-        assert single.push_processed_at is None
-        assert bulk[0].push_processed_at is None
+        assert rows == [(NotificationPushStatus.pending, 2, 0)]
