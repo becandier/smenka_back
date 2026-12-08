@@ -1,5 +1,6 @@
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from sqlalchemy import func, select
@@ -13,6 +14,12 @@ from src.app.models.checklist import (
     ChecklistType,
     PhotoRequirement,
     PhotoSource,
+)
+from src.app.models.checklist_notification import (
+    MAX_NOTIFICATION_RULES_PER_TEMPLATE,
+    ChecklistNotificationAnchor,
+    ChecklistNotificationRecipient,
+    ChecklistNotificationRule,
 )
 from src.app.services import entitlements
 from src.app.services.common import ensure_permission
@@ -117,6 +124,119 @@ async def _get_template(
     return template
 
 
+# --- checklist_notifications: правила уведомлений шаблона -------------------
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationRuleSpec:
+    """Желаемое состояние одного правила (элемент `notification_rules` в
+    POST/PATCH шаблона). `id` — существующее правило этого шаблона, `None` —
+    новое. Позиция — индекс в списке."""
+
+    id: uuid.UUID | None
+    anchor: ChecklistNotificationAnchor
+    offset_minutes: int
+    recipient: ChecklistNotificationRecipient
+
+
+def _validate_notification_rules(specs: Sequence[NotificationRuleSpec]) -> None:
+    """Лимит, затем дубли. Диапазон `offset_minutes` и значения enum уже
+    проверены схемой (422 VALIDATION_ERROR)."""
+    if len(specs) > MAX_NOTIFICATION_RULES_PER_TEMPLATE:
+        raise ChecklistError(
+            "CHECKLIST_NOTIFICATION_RULES_LIMIT",
+            f"У шаблона может быть не больше {MAX_NOTIFICATION_RULES_PER_TEMPLATE} "
+            "правил уведомлений",
+            422,
+        )
+    seen_keys: set[tuple[str, int, str]] = set()
+    seen_ids: set[uuid.UUID] = set()
+    for spec in specs:
+        key = (spec.anchor.value, spec.offset_minutes, spec.recipient.value)
+        # Один и тот же `id` дважды — тоже дубль: непонятно, какое из двух
+        # состояний правила желаемое.
+        if key in seen_keys or (spec.id is not None and spec.id in seen_ids):
+            raise ChecklistError(
+                "CHECKLIST_NOTIFICATION_RULE_DUPLICATE",
+                "Правила уведомлений повторяются: совпадают точка отсчёта, время и адресат",
+                422,
+            )
+        seen_keys.add(key)
+        if spec.id is not None:
+            seen_ids.add(spec.id)
+
+
+async def _replace_notification_rules(
+    session: AsyncSession,
+    template_id: uuid.UUID,
+    specs: Sequence[NotificationRuleSpec],
+) -> None:
+    """Привести правила шаблона к `specs` (полный желаемый список): элемент с
+    `id` обновляется на месте (уже созданные задания ссылаются на него и не
+    теряют связь), без `id` — создаётся, отсутствующие удаляются (их
+    `pending`-задания при обработке уйдут в `skipped/rule_deleted`).
+
+    UNIQUE `(template_id, anchor, offset_minutes, recipient)` — DEFERRABLE
+    INITIALLY DEFERRED, поэтому порядок UPDATE/INSERT внутри flush не важен."""
+    _validate_notification_rules(specs)
+    result = await session.execute(
+        select(ChecklistNotificationRule).where(
+            ChecklistNotificationRule.template_id == template_id
+        )
+    )
+    existing = {rule.id: rule for rule in result.scalars().all()}
+    if any(spec.id is not None and spec.id not in existing for spec in specs):
+        raise ChecklistError(
+            "CHECKLIST_NOTIFICATION_RULE_NOT_FOUND",
+            "Правило уведомления не найдено в этом шаблоне",
+            404,
+        )
+
+    keep_ids = {spec.id for spec in specs if spec.id is not None}
+    for rule_id, rule in existing.items():
+        if rule_id not in keep_ids:
+            await session.delete(rule)
+
+    for position, spec in enumerate(specs):
+        if spec.id is None:
+            session.add(
+                ChecklistNotificationRule(
+                    template_id=template_id,
+                    anchor=spec.anchor,
+                    offset_minutes=spec.offset_minutes,
+                    recipient=spec.recipient,
+                    position=position,
+                )
+            )
+            continue
+        rule = existing[spec.id]
+        rule.anchor = spec.anchor
+        rule.offset_minutes = spec.offset_minutes
+        rule.recipient = spec.recipient
+        rule.position = position
+    await session.flush()
+
+
+async def get_notification_rules_for_templates(
+    session: AsyncSession,
+    template_ids: Collection[uuid.UUID],
+) -> dict[uuid.UUID, list[ChecklistNotificationRule]]:
+    """Правила по шаблонам одним запросом, каждый список отсортирован по
+    `position`. Используется ответами API шаблонов (список и деталь) и
+    планированием заданий на старте смены."""
+    if not template_ids:
+        return {}
+    result = await session.execute(
+        select(ChecklistNotificationRule)
+        .where(ChecklistNotificationRule.template_id.in_(list(template_ids)))
+        .order_by(ChecklistNotificationRule.position, ChecklistNotificationRule.created_at)
+    )
+    rules_by_template: dict[uuid.UUID, list[ChecklistNotificationRule]] = {}
+    for rule in result.scalars().all():
+        rules_by_template.setdefault(rule.template_id, []).append(rule)
+    return rules_by_template
+
+
 async def create_template(
     session: AsyncSession,
     org_id: uuid.UUID,
@@ -124,10 +244,21 @@ async def create_template(
     type_: str,
     is_required: bool,
     requester_id: uuid.UUID,
+    *,
+    notification_rules: Sequence[NotificationRuleSpec] = (),
 ) -> ChecklistTemplate:
     org = await get_organization(session, org_id)
     await ensure_permission(session, org, requester_id, "checklist_templates", "manage")
     await entitlements.require_active_subscription(session, org, requester_id)
+    _validate_notification_rules(notification_rules)
+    # У нового шаблона правил ещё нет — любой `id` чужой. Проверяем до вставки
+    # шаблона, чтобы отказ не оставлял полусозданный шаблон в транзакции.
+    if any(spec.id is not None for spec in notification_rules):
+        raise ChecklistError(
+            "CHECKLIST_NOTIFICATION_RULE_NOT_FOUND",
+            "Правило уведомления не найдено в этом шаблоне",
+            404,
+        )
 
     template = ChecklistTemplate(
         organization_id=org_id,
@@ -137,6 +268,8 @@ async def create_template(
     )
     session.add(template)
     await session.flush()
+    if notification_rules:
+        await _replace_notification_rules(session, template.id, notification_rules)
     logger.info(
         "checklist_template_created",
         org_id=str(org_id),
@@ -199,16 +332,34 @@ async def update_template(
     name: str | None = None,
     type_: str | None = None,
     is_required: bool | None = None,
+    notification_rules: Sequence[NotificationRuleSpec] | None = None,
 ) -> tuple[ChecklistTemplate, int]:
+    """`notification_rules=None` — правила не трогаются; список (в т.ч. пустой) —
+    полный желаемый набор (`_replace_notification_rules`)."""
     org = await get_organization(session, org_id)
     await ensure_permission(session, org, requester_id, "checklist_templates", "manage")
     await entitlements.require_active_subscription(session, org, requester_id)
     template = await _get_template(session, org_id, template_id)
+    new_type = _parse_type(type_) if type_ is not None else None
+
+    # Правила — до правки полей шаблона: отказ по правилам (422/404) не должен
+    # оставлять в транзакции частично применённый PATCH.
+    if notification_rules is not None:
+        # Сериализация конкурентных PATCH одного шаблона: лимит 5 и уникальность
+        # проверяются по прочитанному набору правил — без блокировки два запроса
+        # могли бы вместе превысить лимит.
+        await session.execute(
+            select(ChecklistTemplate.id)
+            .where(ChecklistTemplate.id == template_id)
+            .with_for_update()
+        )
+        await _replace_notification_rules(session, template_id, notification_rules)
+        template.updated_at = datetime.now(UTC)
 
     if name is not None:
         template.name = name
-    if type_ is not None:
-        template.type = _parse_type(type_)
+    if new_type is not None:
+        template.type = new_type
     if is_required is not None:
         template.is_required = is_required
 

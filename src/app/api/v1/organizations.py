@@ -780,6 +780,7 @@ def _settings_to_response(s: "OrganizationSettings") -> dict[str, Any]:
         overtime_request_days=s.overtime_request_days,
         early_start_minutes=s.early_start_minutes,
         checklist_grace_minutes=s.checklist_grace_minutes,
+        checklist_incomplete_notify=s.checklist_incomplete_notify,
     ).model_dump()
 
 

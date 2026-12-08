@@ -37,6 +37,10 @@ class OrganizationSettingsResponse(BaseModel):
         description="Окно дозаполнения чек-листа после закрытия смены в минутах (0–240); "
         "0 — дозаполнение запрещено (checklist_grace_period)"
     )
+    checklist_incomplete_notify: bool = Field(
+        description="Уведомлять руководителей, когда смена закрыта с невыполненным "
+        "обязательным чек-листом (checklist_notifications)"
+    )
 
     model_config = {"from_attributes": True}
 
@@ -82,4 +86,9 @@ class OrganizationSettingsUpdate(BaseModel):
         le=240,
         description="Окно дозаполнения чек-листа после закрытия смены в минутах (0–240); "
         "0 — дозаполнение запрещено",
+    )
+    checklist_incomplete_notify: bool | None = Field(
+        default=None,
+        description="Уведомлять руководителей, когда смена закрыта с невыполненным "
+        "обязательным чек-листом",
     )

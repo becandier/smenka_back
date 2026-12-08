@@ -4,7 +4,45 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 from src.app.models.checklist import PhotoRequirement, PhotoSource
+from src.app.models.checklist_notification import (
+    MAX_NOTIFICATION_OFFSET_MINUTES,
+    MIN_NOTIFICATION_OFFSET_MINUTES,
+    ChecklistNotificationAnchor,
+    ChecklistNotificationRecipient,
+)
 from src.app.schemas.shift import ShiftWorkLocation
+
+
+class ChecklistNotificationRuleInput(BaseModel):
+    """Элемент `notification_rules` в POST/PATCH шаблона (checklist_notifications).
+
+    `id` — существующее правило ЭТОГО шаблона (обновление на месте); без `id` —
+    новое правило. `position` вычисляется из индекса в массиве и не передаётся.
+    """
+
+    id: uuid.UUID | None = Field(
+        default=None,
+        description="UUID существующего правила шаблона; без id — создаётся новое",
+    )
+    anchor: ChecklistNotificationAnchor = Field(
+        description="after_start — после начала смены, before_end — до конца графика",
+    )
+    offset_minutes: int = Field(
+        ge=MIN_NOTIFICATION_OFFSET_MINUTES,
+        le=MAX_NOTIFICATION_OFFSET_MINUTES,
+        description="Смещение в минутах (1–1440)",
+    )
+    recipient: ChecklistNotificationRecipient = Field(
+        description="employee — сотрудник смены, managers — руководители",
+    )
+
+
+class ChecklistNotificationRuleResponse(BaseModel):
+    id: str
+    anchor: str = Field(description="after_start | before_end")
+    offset_minutes: int
+    recipient: str = Field(description="employee | managers")
+    position: int = Field(description="Порядок в UI (индекс в списке)")
 
 
 class TemplateCreate(BaseModel):
@@ -16,6 +54,10 @@ class TemplateCreate(BaseModel):
         default=False,
         description="Обязательный шаблон (влияет на incomplete-статус при завершении смены)",
     )
+    notification_rules: list[ChecklistNotificationRuleInput] = Field(
+        default_factory=list,
+        description="Правила уведомлений (до 5). Порядок в массиве = position",
+    )
 
 
 class TemplateUpdate(BaseModel):
@@ -25,6 +67,14 @@ class TemplateUpdate(BaseModel):
         description="shift_start или shift_end",
     )
     is_required: bool | None = Field(default=None)
+    notification_rules: list[ChecklistNotificationRuleInput] | None = Field(
+        default=None,
+        description=(
+            "Полный желаемый список правил уведомлений (до 5): элемент с id обновляет "
+            "правило на месте, без id — создаёт, отсутствующие в списке удаляются. "
+            "Порядок в массиве = position. Не передано (или null) — правила не меняются"
+        ),
+    )
 
 
 class TemplateResponse(BaseModel):
@@ -37,6 +87,10 @@ class TemplateResponse(BaseModel):
     deleted_at: datetime | None = Field(default=None, description="Момент удаления или null")
     created_at: datetime
     updated_at: datetime
+    notification_rules: list[ChecklistNotificationRuleResponse] = Field(
+        default_factory=list,
+        description="Правила уведомлений шаблона, по position (checklist_notifications)",
+    )
 
     model_config = {"from_attributes": True}
 
@@ -85,6 +139,10 @@ class TemplateDetailResponse(BaseModel):
     updated_at: datetime
     items: list[TemplateItemResponse]
     schedule_ids: list[str] = Field(default_factory=list)
+    notification_rules: list[ChecklistNotificationRuleResponse] = Field(
+        default_factory=list,
+        description="Правила уведомлений шаблона, по position (checklist_notifications)",
+    )
 
 
 class ItemsReorderRequest(BaseModel):
