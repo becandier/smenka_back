@@ -466,7 +466,11 @@ class TestFallbackValidation:
         resp = await client.post(
             "/api/v1/shifts/start",
             headers=employee_headers,
-            json={"geo_fallback_photo_id": photo_id, "geo_fallback_reason": REASON},
+            json={
+                "geo_fallback_photo_id": photo_id,
+                "geo_fallback_reason": REASON,
+                "personal_confirmed": True,
+            },
         )
         assert resp.status_code == 422
         assert resp.json()["error"]["code"] == "VALIDATION_ERROR"

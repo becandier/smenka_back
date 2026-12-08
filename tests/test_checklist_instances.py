@@ -186,7 +186,7 @@ class TestInstanceCreation:
         resp = await client.post(
             "/api/v1/shifts/start",
             headers=ctx["member_headers"],
-            json={},
+            json={"personal_confirmed": True},
         )
         shift_id = resp.json()["data"]["id"]
         r = await client.get(
@@ -925,7 +925,7 @@ class TestAutoFinishIntegration:
         await client.post(
             "/api/v1/shifts/start",
             headers=ctx["member_headers"],
-            json={},
+            json={"personal_confirmed": True},
         )
 
         await db_session.refresh(shift_row)
@@ -968,7 +968,7 @@ class TestAutoFinishIntegration:
         await client.post(
             "/api/v1/shifts/start",
             headers=ctx["member_headers"],
-            json={},
+            json={"personal_confirmed": True},
         )
 
         await db_session.refresh(shift_row)
