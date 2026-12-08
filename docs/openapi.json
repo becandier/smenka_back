@@ -222,7 +222,7 @@
           "auth"
         ],
         "summary": "Выход",
-        "description": "Отзывает refresh_token. Access_token продолжает работать до истечения срока (30 мин).",
+        "description": "Отзывает refresh_token. Access_token продолжает работать до истечения срока (30 мин). push_token (необязательно) — удалить push-устройство этого браузера, если оно принадлежит пользователю refresh_token.",
         "operationId": "logout_api_v1_auth_logout_post",
         "requestBody": {
           "content": {
@@ -3570,6 +3570,122 @@
           }
         }
       }
+    },
+    "/api/v1/push/config": {
+      "get": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Настройки push",
+        "description": "enabled=true, когда на сервере заданы учётные данные Firebase и VAPID-ключ; web_vapid_key — для getToken(vapidKey) в браузере.",
+        "operationId": "get_push_config_api_v1_push_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/push/devices": {
+      "post": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Зарегистрировать устройство",
+        "description": "Upsert по token: новый токен — новое устройство; повтор тем же пользователем идемпотентен (тот же id, 201); токен другого пользователя переходит к текущему. У пользователя не больше 10 устройств: лишние с самым старым last_seen_at удаляются.",
+        "operationId": "register_device_api_v1_push_devices_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushDeviceCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/push/devices/{device_id}": {
+      "delete": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Удалить устройство",
+        "description": "Только своё устройство. Чужое или несуществующее — 404 PUSH_DEVICE_NOT_FOUND.",
+        "operationId": "delete_device_api_v1_push_devices__device_id__delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Device Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3726,6 +3842,18 @@
             "type": "string",
             "title": "Refresh Token",
             "description": "Refresh-токен для отзыва"
+          },
+          "push_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Push Token",
+            "description": "FCM-токен этого браузера (web_push): устройство с ним удаляется, если принадлежит пользователю refresh-токена. Чужой или неизвестный — тихо"
           }
         },
         "type": "object",
@@ -6118,6 +6246,63 @@
           "managers"
         ],
         "title": "ChecklistNotificationRecipient"
+      },
+      "PushDeviceCreate": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Token",
+            "description": "FCM registration token из getToken()"
+          },
+          "app": {
+            "$ref": "#/components/schemas/PushApp",
+            "description": "Приложение: mobile — app.smenka.space, admin — админка"
+          },
+          "platform": {
+            "$ref": "#/components/schemas/PushPlatform",
+            "description": "Платформа клиента; пока только web"
+          },
+          "user_agent": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Agent",
+            "description": "User-Agent браузера для диагностики; длиннее 512 — обрезается"
+          }
+        },
+        "type": "object",
+        "required": [
+          "token",
+          "app",
+          "platform"
+        ],
+        "title": "PushDeviceCreate"
+      },
+      "PushApp": {
+        "type": "string",
+        "enum": [
+          "mobile",
+          "admin"
+        ],
+        "title": "PushApp",
+        "description": "Какое приложение подписалось."
+      },
+      "PushPlatform": {
+        "type": "string",
+        "enum": [
+          "web",
+          "android",
+          "ios"
+        ],
+        "title": "PushPlatform",
+        "description": "Платформа клиента. Пока приходит только `web`; `android`/`ios` — задел под\nнативные сборки."
       }
     },
     "securitySchemes": {

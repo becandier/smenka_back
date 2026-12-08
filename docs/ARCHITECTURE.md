@@ -1,6 +1,18 @@
 # Архитектура — текущее состояние
 
-Последнее обновление: 2026-12-08 (checklist_notifications — напоминания по
+Последнее обновление: 2026-12-08 (web_push — push через Firebase Cloud Messaging
+для всех уведомлений ленты). Новая таблица `push_devices` (FCM registration token'ы
+пользователя, до 10, уникальность по `md5(token)`), колонки
+`notifications.push_status` (`pending|sent|skipped`, `NULL` у строк до фичи) и
+`push_processed_at`. Beat `dispatch_push_notifications` (10 с) шлёт data-сообщения
+FCM на все устройства получателя; `retry_push_delivery` — повтор временных ошибок.
+API: `GET /push/config`, `POST /push/devices`, `DELETE /push/devices/{id}`,
+`GET /notifications/{id}`, необязательный `push_token` в `POST /auth/logout`. Код
+`PUSH_DEVICE_NOT_FOUND` (404). Переменные `FIREBASE_CREDENTIALS_B64` (секрет),
+`FIREBASE_WEB_VAPID_KEY`; без ключей push выключен. Зависимость `firebase-admin`
+7.8.0. Миграция `a7b8c9d0e1f2`. Подробности — секция «Push через FCM (`web_push`)» ниже.
+
+Предыдущее обновление: 2026-12-08 (checklist_notifications — напоминания по
 чек-листам и эскалация руководителям). Две новые таблицы:
 `checklist_notification_rules` (до 5 правил на шаблон: `anchor`
 `after_start`/`before_end`, `offset_minutes` 1–1440, `recipient`
@@ -506,6 +518,96 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
   кратковременная деградация чтения, не ошибка. Решается нарезкой этих задач на
   пачки, если упрёмся.
 
+## Push через FCM (`web_push`)
+
+ТЗ `../docs/tasks/web_push/backend.md`. Модели — `models/push_device.py`, колонки
+`Notification.push_status`/`push_processed_at`; Firebase — `core/firebase.py`
+(единственное место, где трогается `firebase_admin`); отправка — `services/push.py`
+(sync, Celery); устройства — `services/push_device.py` (async); задачи —
+`tasks/push.py`; API — `api/v1/push.py`.
+
+**Устройства** (`push_devices`). Один FCM registration token (`getToken` клиента) —
+одна строка. Уникальность — индекс `uq_push_devices_token_md5` по `md5(token)`:
+токен допускается до 4096 символов, а строка btree-индекса ограничена ~2700 байтами;
+поиск по токену — `md5(token) = md5(:t) AND token = :t`. `POST /push/devices` —
+`INSERT ... ON CONFLICT (md5(token)) DO UPDATE`: тот же пользователь — идемпотентно
+(тот же `id`, всегда `201`), другой пользователь — устройство переходит к текущему
+(вход под другим аккаунтом в том же браузере), `last_success_at` сбрасывается;
+`failure_count = 0` при любой регистрации. Свыше 10 устройств удаляются с самым
+старым `last_seen_at`; регистрации одного пользователя сериализуются
+`pg_advisory_xact_lock`. Токен — секрет-подобные данные: в логах только
+`device_id`, в ответах API токена нет.
+
+**P1 — когда.** Без связи с кодом создания уведомлений: новая строка
+`notifications` получает `push_status='pending'` значением по умолчанию колонки
+(ORM-дефолт и `server_default`), Beat `dispatch_push_notifications` раз в 10 с
+выбирает закоммиченные `pending` по частичному индексу
+`ix_notifications_push_pending (created_at) WHERE push_status = 'pending'`.
+Откаченная транзакция строку не оставляет — push нет. Async-эндпоинты и sync
+Beat-задачи ничего не вызывают и не замедляются; задержка до отправки — ~10–20 с.
+Тик с `expires=30`: занятый воркер не выполняет накопившиеся тики подряд.
+
+**P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`, каждое уведомление —
+свой SAVEPOINT (как в `dispatch_due_jobs`): сбой подготовки помечает его `skipped`
+(лог `push_notification_failed`, без текста исключения), остальные идут дальше.
+Транзакция захвата **коммитится до сети**: строки уведомлений не держатся
+заблокированными на время HTTP к FCM (иначе `POST /notifications/{id}/read` ждал бы
+таймаута FCM). Следствие — «не больше одного раза»: сбой воркера между захватом и
+отправкой теряет push, а не дублирует его. До 50 пачек за тик.
+
+**P3/P4 — пропуски.** `skipped` без отправки: уведомление старше 6 ч на момент
+обработки, push выключен (нет или невалидны учётные данные), у получателя нет
+устройств. Строки с `push_status IS NULL` (до фичи) не выбираются никогда. Без
+учётных данных: `GET /push/config` → `enabled: false`, при старте api (lifespan) и
+worker (`worker_init`) один раз warning `push_disabled` (`reason`:
+`credentials_missing`/`credentials_invalid`); невалидные данные не роняют старт.
+
+**P5/P6 — сообщение.** `messaging.Message(token=…, data=…, webpush=WebpushConfig(
+headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`. `data`
+(все значения — строки): `notification_id`, `type`, `title`, `body` (`""` при
+`null`), `organization_id` (`""` при `null`), `payload` (JSON-строка, `{}` при
+`null`), `tag`, `created_at` (ISO-8601, `Z`). `tag`: `checklist_*`/`shift_*` с
+`payload.shift_id` — `<type>:<shift_id>`, остальные — `<type>:<notification_id>`.
+Бюджет JSON `data` — 3584 байта (лимит FCM 4096 минус обёртка FCM для web push и
+шифрование): не помещается — `payload` → `{}`, затем укорачивается `body`
+(в крайнем случае `title`) с многоточием. `Message.token` в firebase-admin 7.8
+помечен устаревшим в пользу `fid`; FID-регистрация вне scope, предупреждение
+заглушено точечно.
+
+**P7 — ответы FCM** (`classify`). `send_each` по ≤500 сообщений вне транзакции,
+таймаут HTTP 10 с (`httpTimeout`). Затем короткая транзакция по устройствам, по
+устройству за прогон:
+- `UNREGISTERED`, `SENDER_ID_MISMATCH`, `INVALID_ARGUMENT` с нарушением поля
+  `message.token` (или текстом «registration token») — устройство удаляется;
+- успех — `last_success_at`, `failure_count = 0`;
+- `QUOTA_EXCEEDED`/`RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `INTERNAL`, таймаут,
+  `UNKNOWN` — `failure_count += 1` **один раз за прогон** (пачка уведомлений во
+  время сбоя FCM не выбивает устройство сразу); 10 подряд — устройство удаляется;
+  иначе `retry_push_delivery` через 60/300/900/1800/1800 с (≤30 мин: отложенная
+  задача с `acks_late` переотдаётся Redis-брокером через `visibility_timeout` 1 ч);
+  повтор, который вышел бы за 6 ч от создания уведомления, не планируется;
+- `THIRD_PARTY_AUTH_ERROR`, прочие `UNAUTHENTICATED`/`PERMISSION_DENIED` — один
+  `error` `push_auth_failed` на прогон, без повторов и без счётчика;
+- прочий `INVALID_ARGUMENT` и иные ошибки — `warning` `push_send_failed`, без
+  повторов; исключение из `send_each` целиком (например, не получен OAuth-токен) —
+  `push_send_batch_failed`, сообщения пачки так же `failed`.
+Повтор шлёт только на устройства, которые всё ещё принадлежат получателю: токен
+мог перейти к другому пользователю.
+
+**P8 — получатели.** Все устройства `notification.user_id`, оба `app`. Серверной
+настройки «push выключен» нет: переключатель в профиле удаляет устройство
+(`DELETE /push/devices/{id}`), выход — `push_token` в `POST /auth/logout` (по
+refresh-токену, в том числе уже отозванному: повторный выход после сбоя сети тоже
+останавливает push этого браузера; чужой или неизвестный токен — тихо).
+
+**Известные ограничения.**
+- Ретенции `push_devices` нет: устройство, которое не открывали месяцами, живёт,
+  пока FCM не ответит `UNREGISTERED` или 10 временных ошибок подряд.
+- Повторы живут в Redis-брокере: рестарт Redis без персистентности теряет
+  запланированные повторы (push — дополнение к ленте, лента не теряется).
+- `TTL` сообщения — фиксированные 21600 с от отправки: повтор через ~1,5 ч может
+  быть доставлен до ~7,5 ч после события.
+
 ## Модели (SQLAlchemy)
 
 | Модель | Таблица | Описание |
@@ -549,7 +651,8 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | `KnowledgeNode` | `knowledge_nodes` | Узел дерева базы знаний (org_id→CASCADE, parent_id self-ref nullable→CASCADE — бесконечная вложенность, kind section/page VARCHAR16, title, icon nullable, position int, all_members bool — тумблер «видно всем», content jsonb nullable — блоки только для page, schema_version smallint=1, created_by→users SET NULL, created/updated_at). Индексы `(organization_id)`, `(parent_id)`, `(organization_id, parent_id, position)`. Только организационный режим |
 | `KnowledgeNodeAccess` | `knowledge_node_access` | ACL-правило на узле (node_id→CASCADE, subject_type role/member VARCHAR16, role_id nullable→organization_roles CASCADE, member_user_id nullable→users CASCADE, effect allow/deny VARCHAR8, created_at). CHECK целостности субъекта; частичные UNIQUE `(node_id, role_id) WHERE role` и `(node_id, member_user_id) WHERE member`; индекс `(node_id)` |
 | `KnowledgeNodeFile` | `knowledge_node_files` | Реестр привязок файла к странице (node_id→CASCADE, file_id→`files.id` CASCADE **UNIQUE**, created_at, PK(node_id,file_id)). «FK от потребителя» как `checklist_item_photos`: пока строка есть — файл `is_attached=true`. `UNIQUE(file_id)` ⇒ один файл = одна страница |
-| `Notification` | `notifications` | Внутриапповое уведомление пользователя, pull-модель без OS/web-push (user_id→`users` CASCADE, organization_id nullable→CASCADE — контекст события, type VARCHAR(48) без CHECK-ограничения — новый тип будущей фичи не требует миграции схемы, title, body nullable, payload jsonb nullable, is_read bool default false, read_at nullable, created_at). Индексы `(user_id, created_at DESC)` (лента), `(user_id, is_read)` (счётчик/фильтр unread). Получатель — `User`, не `OrganizationMember` — работает и для сотрудника в организации, и для персонального режима. Producers: `employee_tests` (`test_assigned`), ручные смены/начисления, тарифы, `checklist_notifications` (`checklist_reminder`/`checklist_overdue`/`checklist_incomplete`) |
+| `Notification` | `notifications` | Уведомление пользователя: лента (pull) и push через FCM (`web_push`: `push_status` enum `notification_push_status` (`pending`/`sent`/`skipped`) nullable, default `pending`, `NULL` у строк до фичи — не пушатся; `push_processed_at` nullable; частичный индекс `ix_notifications_push_pending (created_at) WHERE push_status = 'pending'`; наружу не отдаются) (user_id→`users` CASCADE, organization_id nullable→CASCADE — контекст события, type VARCHAR(48) без CHECK-ограничения — новый тип будущей фичи не требует миграции схемы, title, body nullable, payload jsonb nullable, is_read bool default false, read_at nullable, created_at). Индексы `(user_id, created_at DESC)` (лента), `(user_id, is_read)` (счётчик/фильтр unread). Получатель — `User`, не `OrganizationMember` — работает и для сотрудника в организации, и для персонального режима. Producers: `employee_tests` (`test_assigned`), ручные смены/начисления, тарифы, `checklist_notifications` (`checklist_reminder`/`checklist_overdue`/`checklist_incomplete`) |
+| `PushDevice` | `push_devices` | Устройство для push через FCM (`web_push`): user_id→`users` CASCADE indexed, `token` TEXT (FCM registration token, уникальность — индекс `uq_push_devices_token_md5` по `md5(token)`), `app` enum `push_device_app` (`mobile`/`admin`), `platform` enum `push_device_platform` (`web`/`android`/`ios`), `user_agent` VARCHAR(512) nullable, `created_at`, `last_seen_at` (каждая регистрация), `last_success_at` nullable, `failure_count` int default 0 (временные ошибки FCM подряд, 10 — удаление). Не больше 10 на пользователя |
 | `TestTemplate` | `test_templates` | Шаблон теста сотрудников (org_id→CASCADE, title, description nullable, pass_threshold_percent int default 70 (0–100), max_attempts int default 1 (≥1), reveal_answers bool default true, shuffle_questions bool default false — подсказка клиенту, is_deleted bool default false + deleted_at/deleted_by_user_id — не назначается/не проходится, soft-delete, `unified_soft_delete`). `question_count`/`total_points` — вычисляемые в ответах, не колонки (employee_tests) |
 | `TestQuestion` | `test_questions` | Вопрос шаблона (template_id→`test_templates` CASCADE, text, type `single_choice`/`multiple_choice` VARCHAR(32) `native_enum=False`, points int default 1 (≥1), position) |
 | `TestQuestionOption` | `test_question_options` | Вариант ответа вопроса (question_id→`test_questions` CASCADE, text VARCHAR(500), is_correct bool default false, position) |
@@ -716,8 +819,12 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | PUT | `/api/v1/organizations/{org_id}/knowledge/nodes/{node_id}/access` | Bulk-замена набора правил + all_members (атомарно) | Bearer (owner/admin/super_admin) |
 | GET | `/api/v1/notifications` | Лента уведомлений (`created_at DESC`, опц. `unread=true`); элемент — `{id, type, title, body, organization_id, payload, is_read, created_at}` (`organization_id` — с `checklist_notifications`) | Bearer |
 | GET | `/api/v1/notifications/unread-count` | Счётчик непрочитанных (для бейджа колокольчика) | Bearer |
+| GET | `/api/v1/notifications/{id}` | Одно своё уведомление в формате элемента ленты (`web_push`: открыть по нажатию на push); чужое/нет — `404 NOTIFICATION_NOT_FOUND` | Bearer |
 | POST | `/api/v1/notifications/{id}/read` | Пометить прочитанным (идемпотентно) | Bearer |
 | POST | `/api/v1/notifications/read-all` | Пометить все прочитанными (только свои непрочитанные) | Bearer |
+| GET | `/api/v1/push/config` | `{enabled, web_vapid_key}`: `enabled` — есть учётные данные Firebase и VAPID-ключ; ключ отдаётся только при `enabled` (`web_push`) | Bearer |
+| POST | `/api/v1/push/devices` | Регистрация устройства `{token, app, platform, user_agent?}` (`token` 1–4096 символов, `app` `mobile`/`admin`, `platform` `web`/`android`/`ios`) → `201 {id, app, platform, created_at}`; upsert по токену (перенос, лимит 10, идемпотентно) | Bearer |
+| DELETE | `/api/v1/push/devices/{id}` | Удалить своё устройство → `204`; чужое/нет — `404 PUSH_DEVICE_NOT_FOUND` | Bearer |
 | POST | `/api/v1/organizations/{id}/test-templates` | Создать шаблон теста (вложенно вопросы/варианты; то же тело — формат импорта) | Bearer (owner/admin) |
 | POST | `/api/v1/organizations/{id}/test-templates/validate` | Сухая проверка тела шаблона без создания | Bearer (owner/admin) |
 | GET | `/api/v1/organizations/{id}/test-templates` | Список шаблонов (+`question_count`/`total_points`/`assignments_count`), опц. `include_deleted` (было `archived: bool|None` до `unified_soft_delete`) | Bearer (owner/admin) |
@@ -914,7 +1021,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 
 > **Личные настройки (`table_column_settings`).** Хранилище непрозрачных JSON-значений по строковому ключу за пользователем (`user_preferences`): сервер не знает, что такое «таблица» и «столбец», — админка кладёт туда раскладку столбцов (`admin.table.<resource>`), позже может писать и мобилка (`mobile.*`; пространство имён — соглашение клиентов, сервер его не проверяет). Ключ — `^[a-z0-9][a-z0-9._-]{0,119}$` (валидация `Path(pattern=...)`), значение — только JSON-объект (`PreferenceUpdate.value: dict`), не больше 8192 байт в компактной сериализации UTF-8 (`json.dumps(..., ensure_ascii=False, separators=(",", ":"), allow_nan=False)`, `schemas/user_preference.serialized_size`); вложенность не больше 32 уровней (сам `value` — уровень 1, каждый объект/массив +1) — без ограничения значение глубже ~255 уровней сохранялось, но не сериализовалось pydantic-core в ответ и ломало все последующие `GET` пользователя; нулевой символ `\u0000` запрещён в строках и ключах на любой глубине (PostgreSQL JSONB его отвергает; проверяется символ в распарсенных строках, литерал «обратный слэш + u0000» допустим) — обе проверки делает `check_structure` итеративным обходом со стеком и ранним выходом до `json.dumps`; `NaN`/`Infinity` (их пропускает парсер тела) и одиночные суррогаты отклоняются как «некорректный JSON»; нарушения — стандартный `422 VALIDATION_ERROR` с `validation[].field` = `path.key` / `body.value` / `query.prefix`. `PUT` — атомарный upsert `INSERT ... ON CONFLICT (user_id, key) DO UPDATE` (параллельные записи одного ключа без ошибок, побеждает последняя); перед ним одним запросом считаются `count(*)` и наличие ключа — лимит 200 ключей проверяется только при создании нового (`409 PREFERENCES_LIMIT_REACHED`), перезапись проходит всегда; гонка двух созданий на границе лимита сознательно не закрывается (лимит мягкий). Фильтр `GET ?prefix=` — через `starts_with()`, а не `LIKE`: `_` входит в алфавит ключа. `DELETE` идемпотентен (`{deleted: 0|1}`, 200). Доступ — только `authenticated`, изоляция по `user_id` из токена (чужие настройки недоступны и `super_admin`); проверки подписки, прав организации и профилей доступа не применяются — запись работает и в read-only режиме организации. В `audit_logs` не пишется. Миграция `c7d8e9f00014`.
 
-> **Центр уведомлений (`notifications`).** Внутриапповая pull-модель без OS/web-push: клиент сам запрашивает ленту и счётчик, сервер ничего не push-ит. Одна таблица `notifications`, получатель — `User` (не `OrganizationMember`) — работает и для сотрудника в организации, и для персонального режима; `organization_id` — контекст события (`null` для платформенных/персональных); в ответе `NotificationOut` отдаётся с `checklist_notifications`. `type` — обычный `VARCHAR(48)` без CHECK-ограничения (не SQLAlchemy `Enum` на колонке) — новый тип уведомления будущей фичи не требует миграции схемы; `NotificationType` (`models/notification.py`) — только типобезопасность вызовов `create_notification` внутри бэка, не источник правды для БД. **Публичного эндпоинта создания нет** — уведомления создаёт исключительно сервисный слой (`create_notification`/`bulk_create_notifications`, без `commit` — транзакцией управляет вызывающий код), поэтому создание уведомления атомарно с бизнес-событием (например, назначением теста). `GET /notifications` — лента `created_at DESC`, опц. `unread=true`; `GET /notifications/unread-count` — для бейджа колокольчика; `POST /notifications/{id}/read` — идемпотентно (повторный вызов на уже прочитанном не двигает `read_at`, 200); `POST /notifications/read-all` — массово, только свои непрочитанные. Изоляция по `user_id` на каждом эндпоинте — чужое уведомление недоступно (`404 NOTIFICATION_NOT_FOUND`, существование не раскрывается). Единственный текущий производитель событий — `employee_tests` (`type=test_assigned` при назначении теста). Миграция `6686fd74797c`.
+> **Центр уведомлений (`notifications`).** Внутриапповая pull-модель: клиент сам запрашивает ленту и счётчик; с `web_push` каждое новое уведомление дополнительно уходит push через FCM (секция «Push через FCM» выше), лента остаётся основным каналом. Одна таблица `notifications`, получатель — `User` (не `OrganizationMember`) — работает и для сотрудника в организации, и для персонального режима; `organization_id` — контекст события (`null` для платформенных/персональных); в ответе `NotificationOut` отдаётся с `checklist_notifications`. `type` — обычный `VARCHAR(48)` без CHECK-ограничения (не SQLAlchemy `Enum` на колонке) — новый тип уведомления будущей фичи не требует миграции схемы; `NotificationType` (`models/notification.py`) — только типобезопасность вызовов `create_notification` внутри бэка, не источник правды для БД. **Публичного эндпоинта создания нет** — уведомления создаёт исключительно сервисный слой (`create_notification`/`bulk_create_notifications`, без `commit` — транзакцией управляет вызывающий код), поэтому создание уведомления атомарно с бизнес-событием (например, назначением теста). `GET /notifications` — лента `created_at DESC`, опц. `unread=true`; `GET /notifications/unread-count` — для бейджа колокольчика; `POST /notifications/{id}/read` — идемпотентно (повторный вызов на уже прочитанном не двигает `read_at`, 200); `POST /notifications/read-all` — массово, только свои непрочитанные. Изоляция по `user_id` на каждом эндпоинте — чужое уведомление недоступно (`404 NOTIFICATION_NOT_FOUND`, существование не раскрывается). Единственный текущий производитель событий — `employee_tests` (`type=test_assigned` при назначении теста). Миграция `6686fd74797c`.
 
 > **Тестирование сотрудников (`employee_tests`).** Паттерн «шаблон → снимок», как у чек-листов: админ/owner создаёт **шаблон** теста (вопросы `single_choice`/`multiple_choice` с вариантами и баллами) и **назначает** его сотрудникам; при старте попытки вопросы/варианты **снимаются в снапшот** (`test_attempt_questions`/`test_attempt_options`) — правка/архивация шаблона после старта попытки не искажает уже сданный результат. Инварианты шаблона (`services/employee_test.validate_template_payload`, единый код `422 TEST_TEMPLATE_INVALID`): ≥1 вопрос, у каждого ≥2 варианта, `single_choice` — ровно один верный, `multiple_choice` — минимум один, `points≥1`, `0≤pass_threshold_percent≤100`, `max_attempts≥1`; та же функция используется в `POST .../test-templates`, `PATCH .../test-templates/{id}` (если передан `questions`) и `POST .../test-templates/validate` (сухая проверка для кнопки «Проверить JSON» в админке, ничего не пишет). **Назначение** (`test_assignments`) — upsert по `UNIQUE(template_id, member_id)`: повторное назначение обновляет только `due_at`, не сбрасывает результаты; для КАЖДОГО нового назначения создаётся уведомление `test_assigned` через `services/notification.bulk_create_notifications` в той же транзакции (`session.flush()` до создания уведомлений — нужен `id` назначения в `payload`). **Прохождение** (`org_member`, сам про себя): старт попытки (`POST .../attempts`) гейтится тремя guard'ами — шаблон не удалён (`400 TEST_TEMPLATE_DELETED`, было `TEST_TEMPLATE_ARCHIVED` до `unified_soft_delete`), не `passed=true` (`409 TEST_ALREADY_PASSED`), `attempts_used < max_attempts` (`409 TEST_ATTEMPTS_EXHAUSTED`); повторный вызов при уже открытой `in_progress` попытке возвращает её же (не плодит дубли), конкурентный старт дополнительно сериализован `SELECT ... FOR UPDATE` на строку назначения. **Грейдинг** (`submit_attempt`/`compute_awarded`) — all-or-nothing: полные баллы вопроса только если множество выбранных вариантов == множеству верных, иначе 0; `percent=round(score/max_score*100)`, `passed` сравнивается со **снимком** `pass_threshold_percent` попытки, не с живым значением шаблона (ADR-003 — колонка `test_attempts.pass_threshold_percent`, отсутствующая в исходной таблице `backend.md`, добавлена по явному текстовому требованию того же документа). После submit денормализуется `test_assignments`: `attempts_used+=1`, `best_percent=max(...)`, `passed` sticky (раз `true` — остаётся), `status` — `passed`/`failed` (если попытки исчерпаны)/`in_progress`. **Реестр для админки** (`GET .../test-templates/{id}/assignments`, `GET .../test-assignments`) отдаёт `TestAssignmentOut` с денормализованными `attempts_used`/`best_percent`/`passed`/`last_attempt_at` + **`last_attempt_id`** (additive nullable — id последней **сданной** попытки; `services/employee_test.get_latest_submitted_attempt_ids`, `DISTINCT ON` тем же паттерном, что `services/overtime.get_latest_overtime_for_shifts`): без этого поля реестр не мог открыть разбор попытки (`GET .../test-attempts/{id}`) — пробел обнаружен на ревью admin-трека (`docs/tasks/employee_tests/STATUS.md`) и закрыт контракт-фиксом аналитика до релиза бэка. Снятие назначения (`DELETE .../test-assignments/{id}`, `test_assignment_unassign`) — безвозвратное: работает при любом `status`/`attempts_used` (ограничение `409 TEST_ASSIGNMENT_HAS_ATTEMPTS` снято решением владельца — история сдач сознательно не сохраняется), попытки и их снимки уходят каскадом (FK `ON DELETE CASCADE`), в той же транзакции удаляется уведомление `test_assigned` этого назначения (иначе тап по нему у сотрудника вёл в `404`); повторный снятие уже удалённого → `404 TEST_ASSIGNMENT_NOT_FOUND`. Soft-delete шаблона также прячет его назначения из обоих реестров: `GET /my/test-assignments`(`/{id}`) фильтрует `TestTemplate.is_deleted IS FALSE` (в т.ч. в `total`; деталь удалённого → `404 TEST_ASSIGNMENT_NOT_FOUND`), `GET .../test-assignments` (админ) — тот же фильтр по умолчанию с обходом через `include_deleted=true`; `GET .../test-templates/{id}/assignments` (шаблон выбран явно) фильтр не применяет. `restore_template` возвращает назначения в оба реестра без отдельной логики. Персональный режим (`organization_id=null`) тестов не касается — только организационные. Миграция `9632b96364fd` (зависит от `notifications` — назначение создаёт уведомление в той же транзакции).
 
@@ -964,7 +1071,9 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | `services/email_template.py` | Рендер письма «Код подтверждения» из `templates/verification_code_email.html` (собран из `docs/email-templates/verification-code/index.mjml`) — подстановка кода/TTL строковой заменой |
 | `services/file_storage.py` | Файловое хранилище: политики категорий (`CATEGORY_POLICIES`), валидация размера/реального MIME, генерация ключа, реестр `files`, presigned URL, удаление, права по category (`FileError`); **shift_geo_photo_fallback:** категория `shift_geo_photo` (политика как у `checklist_photo`: загрузка — любой участник org, чтение — владелец/admin/owner org/super_admin) |
 | `services/user_preference.py` | Личные настройки (`PreferenceError`, `PREFERENCES_LIMIT`=200): `list_preferences` (опц. `prefix` через `starts_with`), `put_preference` (проверка лимита + upsert `ON CONFLICT DO UPDATE`), `delete_preference` (идемпотентно, 0/1) |
-| `services/notification.py` | Внутриапповый центр уведомлений (`NotificationError`): `create_notification`/`bulk_create_notifications` (без `commit` — вызывается производителем события в его транзакции), `list_notifications`/`count_unread`, `mark_read` (идемпотентно)/`mark_all_read` |
+| `services/notification.py` | Центр уведомлений (`NotificationError`): `create_notification`/`bulk_create_notifications` (без `commit` — вызывается производителем события в его транзакции; push подхватывается Beat по `push_status='pending'`), `list_notifications`/`count_unread`, `get_notification` (своё, иначе 404), `mark_read` (идемпотентно)/`mark_all_read` |
+| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, SAVEPOINT на уведомление, переход `sent`/`skipped`), `build_data`/`push_tag`/`fit_data`/`build_message`, `send_deliveries` (`send_each` по ≤500), `classify` (ответ FCM → исход), `apply_results` (устройства: удаление, `failure_count`, `last_success_at`; цели повтора), `retry_countdown`/`load_retry` |
+| `services/push_device.py` | **web_push**, async (`PushError`): `register_device` (upsert по `md5(token)`, перенос, лимит 10, advisory-lock), `delete_device` (своё, иначе 404), `delete_device_by_token` (для logout) |
 | `services/employee_test.py` | Тестирование сотрудников (`TestError`): CRUD шаблонов + инварианты (`validate_template_payload` — единый `TEST_TEMPLATE_INVALID`), `validate_template_only` (сухая проверка); назначения (`assign_template` — upsert + уведомление `test_assigned` в той же транзакции, `list_template_assignments`/`list_org_assignments`/`delete_assignment`, `get_latest_submitted_attempt_ids` — `DISTINCT ON`, для `TestAssignmentOut.last_attempt_id`); прохождение (`start_attempt`/`submit_attempt`/`compute_awarded` — all-or-nothing грейдинг); `get_attempt_review` (админский разбор попытки) |
 | `services/entitlements.py` | **tariffs:** слой энтайтлментов (`SubscriptionError`, `EffectiveStatus`, `PlanFeature`, `LimitKind`, `GRACE_DAYS`, `EXPIRING_SOON_DAYS`(7)): `compute_effective_status`/`grace_ends_at`/`days_left`/`period_reference` (чистые функции от дат через общий `_resolve`), `is_expiring_soon` (единый источник правды для «истекает в ближайшие N дней» — переиспользован в `list_admin_subscriptions` (`expiring_soon`) и `get_summary` (`expiring_in_7_days`), чтобы фильтр реестра и счётчик сводки не расходились), `get_plan`/`get_active_plan`/`get_subscription`/`get_effective_plan`, `count_employees`/`count_locations`, три проверки `require_active_subscription`/`require_feature`/`require_capacity` (вызываются из сервисов сразу после ролевых guard'ов — НЕ FastAPI `Depends()`, см. docstring модуля), `create_subscription_for_org` (автосоздание при `POST /organizations`) |
 | `services/subscription.py` | **tariffs:** `list_plans` (витрина), `build_subscription_payload` (общая нагрузка для `GET .../subscription` и additive-поля `GET /organizations/{id}`), admin-операции — `list_admin_subscriptions` (реестр, фильтр/сортировка в Python, опциональный `expiring_soon` через `entitlements.is_expiring_soon`, строка несёт `effective_plan` → `limits`), `patch_subscription`/`extend_subscription` (`entitlements.add_months` — календарный сдвиг с клампом дня, переиспользуется `services/billing.py`), `list_events`, `get_summary` (MRR/по статусу/по тарифу, `expiring_in_7_days` через тот же `entitlements.is_expiring_soon`) |
@@ -1019,6 +1128,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 | `tasks/shifts.py` | `auto_finish_stale_pauses` — завершение просроченных пауз (+ аудит `pause.auto_finish`, actor=null) | Каждые 5 мин |
 | `tasks/shifts.py` | `finalize_expired_checklist_grace_periods` — терминальная фиксация (`pending`→`incomplete`) обязательных чек-листов завершённых смен, у которых истекло окно `checklist_grace_minutes` (`checklist_grace_period`); кандидаты — по частичному индексу `ix_checklist_instances_pending_required`; переведённые в `incomplete` экземпляры уходят руководителям одним `checklist_incomplete` на смену (`checklist_notifications`, R3) | Каждые 60 сек |
 | `tasks/checklist_notifications.py` | `dispatch_checklist_notifications` — **checklist_notifications (R2):** наступившие `pending`-задания пачками по 64 под `FOR UPDATE SKIP LOCKED` (до 50 пачек за запуск), `checklist_reminder` сотруднику / `checklist_overdue` руководителям либо `skipped` с причиной; каждое задание — свой SAVEPOINT, упавшее → `skipped/error`, пачка не останавливается | Каждые 60 сек |
+| `tasks/push.py` | `dispatch_push_notifications` — **web_push:** `pending`-уведомления пачками по 64 (до 50 за запуск): захват и коммит → `send_each` вне транзакции → ответы FCM по устройствам → планирование повторов; `retry_push_delivery` — повтор временных ошибок (не по расписанию, `apply_async(countdown=…)`) | Каждые 10 с (`expires=30`) |
 | `tasks/cleanup.py` | `cleanup_expired_tokens` — очистка протухших токенов/кодов | Ежедневно 03:00 UTC |
 | `tasks/cleanup.py` | `cleanup_orphan_files` — удаление файлов-сирот (`is_attached=false`, старше `ORPHAN_FILE_TTL_HOURS`): объект в S3 + строка; батчами (`LIMIT`+`FOR UPDATE SKIP LOCKED`, до 20×500 за запуск); строка `files` удаляется, только если объект в S3 реально удалён (или уже отсутствовал) — при `StorageError` строка остаётся до следующего часового запуска (**checklist_photo_retention**: до этой фичи при `StorageError` строка удалялась всё равно, объект оставался в бакете навсегда) | Ежечасно |
 | `tasks/cleanup.py` | `purge_expired_files` — **storage_housekeeping** (заменяет `purge_expired_checklist_photos`): удаляет ОБЪЕКТ S3 (не строку) по трём правилам ПО ОЧЕРЕДИ, каждое со своим счётчиком в логе `files_purged` — `checklist_photo` (`created_at < now − CHECKLIST_PHOTO_RETENTION_DAYS`), `shift_geo_photo` (`created_at < now − SHIFT_GEO_PHOTO_RETENTION_DAYS`, фото старта смены без геопроверки — лицо сотрудника), `deleted_organization` (любая категория, `organization_id` организации с `is_deleted=true AND deleted_at < now − DELETED_ORG_FILE_RETENTION_DAYS`); общий инвариант кандидатов — `is_attached=true AND purged_at IS NULL`. Файл, подходящий под несколько правил, обрабатывается первым же (повторно не выбирается — `purged_at` уже стоит). Каждое правило — свой батч-цикл (до 20×500, `FOR UPDATE SKIP LOCKED`, commit после батча); `retention_days<=0` пропускает правило целиком; `StorageError` в батче останавливает ТОЛЬКО своё правило, остальные продолжают в этом же запуске | Ежедневно 02:00 UTC |
@@ -1029,6 +1139,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 - Redis 7 — брокер Celery + хранилище rate-limit (slowapi) и счётчиков lockout
 - Celery worker с встроенным Beat (один контейнер); включены task-события (`task_track_started`/`*_send_*_event`) для мониторинга (Flower в проде), `acks_late`, сигнал `task_failure` → structlog (+ Sentry через CeleryIntegration)
 - Синхронные DB-сессии для задач (`sync_session_factory` в `database.py`)
+- Ещё одно sync-исключение: `services/push.py` (web_push) — его вызывают только Celery-задачи `tasks/push.py`
 - Исключение из правила «сервис принимает `AsyncSession`»: `services/checklist_notification.py` (R2–R4) написан на sync `Session` — его вызывают Beat-задачи напрямую, а async-путь (`finalize_shift_checklists`) через `AsyncSession.run_sync` в той же транзакции; async там только планирование R1 (`schedule_jobs_for_instances`)
 
 ---
@@ -1049,6 +1160,7 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 
 - **Redis** — брокер Celery, хранилище rate-limit (slowapi) и счётчиков блокировки аккаунтов
 - **Sentry** — error-tracking бэка (включается при `SENTRY_DSN`; провижининг — `DEPLOY_NOTES.md`)
+- **Firebase Cloud Messaging** — push (`web_push`): `firebase-admin` (HTTP v1, `messaging.send_each`), проект `smenka-6995a`; включается при `FIREBASE_CREDENTIALS_B64` (base64 JSON service account, секрет) и `FIREBASE_WEB_VAPID_KEY` (публичный ключ Web Push certificates, отдаётся клиентам); без них push выключен. Доступность `fcm.googleapis.com` с прод-VPS не замерялась
 - **SendPulse** — отправка кодов подтверждения по email, REST API (статический API-ключ как Bearer-токен + `/smtp/emails`; включается при `EMAIL_PROVIDER=sendpulse` + кредах; транспорт сменный — `services/email.py`/`email_provider.py`/`email_sendpulse.py`, `httpx`)
 - **ЮKassa** — онлайн-оплата подписки (`online_payments`): API v3 (`httpx`, HTTP Basic `shopId`/`secretKey`), включается при `YOOKASSA_ENABLED=true`; `YOOKASSA_MODE=test/live` определяет активную пару кредов и `payments.is_test`; вебхук `POST /billing/yookassa/webhook` принимает уведомления с проверкой IP источника по официальному списку сетей провайдера — `services/yookassa_client.py`/`services/billing.py`
 

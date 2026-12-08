@@ -6,6 +6,16 @@
 
 ---
 
+## Фича — Push через FCM для всех уведомлений ленты (`web_push`) `[~]`
+ТЗ: `../../docs/tasks/web_push/backend.md`  STATUS: `../../docs/tasks/web_push/STATUS.md`  ADR: `docs/decisions/005-web-push-delivery.md`
+- [x] Таблица `push_devices` (уникальность по `md5(token)`), enum-типы, `notifications.push_status`/`push_processed_at` (строки до фичи — `NULL`, новые — `pending`), частичный индекс pending; миграция `a7b8c9d0e1f2` (аддитивная, `lock_timeout 5s`, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым объектам без расхождений)
+- [x] `core/firebase.py`: `FIREBASE_CREDENTIALS_B64` → `firebase-admin` 7.8.0, без ключей push выключен (P4), warning при старте api и worker
+- [x] `services/push.py` + Beat `dispatch_push_notifications` (10 с): захват под `FOR UPDATE SKIP LOCKED` с SAVEPOINT на уведомление и коммитом до сети, устаревшее > 6 ч → `skipped`, data-only сообщение с `TTL`/`Urgency`, `tag`, урезание `payload` до 4 КБ, ответы FCM, повтор `retry_push_delivery` (P1–P8)
+- [x] API: `GET /push/config`, `POST /push/devices` (upsert, перенос, лимит 10), `DELETE /push/devices/{id}` (`404 PUSH_DEVICE_NOT_FOUND`), `GET /notifications/{id}`, `push_token` в `POST /auth/logout`
+- [x] Тесты `tests/test_push_api.py`, `tests/test_push_dispatch.py` (FCM мокается на `messaging.send_each`, БД реальная)
+- [x] `docs/openapi.json` — пути `/push/*`, `LogoutRequest` и новые компоненты — точечно; `.env.prod.example`, `../docs/ERROR_FORMAT.md`
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Уведомления по чек-листам (`checklist_notifications`) `[~]`
 ТЗ: `../../docs/tasks/checklist_notifications/backend.md`  STATUS: `../../docs/tasks/checklist_notifications/STATUS.md`
 - [x] Таблицы `checklist_notification_rules` (CHECK 1–1440, UNIQUE deferrable) и `checklist_notification_jobs` (частичный индекс pending по `due_at`, частичный UNIQUE instance+rule), enum-типы, `organization_settings.checklist_incomplete_notify`; миграция `e1f2a3b4c5d6` (аддитивная, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым таблицам без расхождений)
