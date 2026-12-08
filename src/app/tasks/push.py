@@ -8,11 +8,13 @@
   Одновременно идёт не больше одного разбора (advisory-блокировка): тик с
   медленным FCM не копит параллельные задачи, которые заняли бы все слоты
   воркера и задержали бы остальные Beat-задачи.
-  Если `send_each` упал целиком (OAuth, сеть, учётные данные), проход
-  останавливается, неотправленные уведомления возвращаются в `pending` и уходят
-  следующим проходом (старше 6 ч — `skipped`); ошибка — один `error` за проход.
-- `retry_push_delivery` — повтор для устройств с временной ошибкой FCM,
-  планируется с задержкой из `RETRY_COUNTDOWNS`.
+  Если FCM недоступен для всей пачки (OAuth, сеть, исключение из `send_each`),
+  проход останавливается, неотправленные уведомления возвращаются в `pending` с
+  отметкой времени и уходят после паузы 1–5 мин (старше 6 ч — `skipped`). Лог —
+  `error` в начале серии сбоев, дальше `warning`, при восстановлении `info`.
+- `retry_push_delivery` — повтор после HTTP-ответа FCM 429/500/503, планируется с
+  задержкой из `RETRY_COUNTDOWNS`; выполняется под той же блокировкой, что и разбор,
+  поэтому push занимает не больше одного слота воркера.
 - `cleanup_stale_push_devices` — раз в сутки удаляет устройства, которые не
   регистрировались 60 дней.
 """
@@ -87,33 +89,51 @@ def _single_dispatcher() -> Iterator[bool]:
         yield bool(acquired)
 
 
-def _deliver(deliveries: Sequence[Delivery], attempt: int) -> tuple[ApplyResult, SendReport]:
+def _deliver(
+    deliveries: Sequence[Delivery], attempt: int, *, claimed_retried: int = 0
+) -> tuple[ApplyResult, SendReport]:
     """Отправить, применить ответы FCM и запланировать повтор номер `attempt + 1`.
 
-    Сбой `send_each` целиком: в проходе Beat (`attempt == 0`) неотправленные
-    уведомления возвращаются в `pending`; в повторе — планируется следующий повтор
-    этих сообщений. Устройства в обоих случаях не трогаются. Ошибка — один `error`."""
+    Перед отправкой отбрасываются устройства, которые после захвата перешли к
+    другому пользователю или удалены. Сбой всей пачки (`SendReport.error`):
+    - в проходе Beat (`attempt == 0`) уведомления, ни одно сообщение которых не
+      получило ответа FCM, возвращаются в `pending`; лог — `error` в начале серии
+      сбоев, `warning` дальше (`claimed_retried` — сколько уведомлений прохода уже
+      возвращались, плюс `has_release_backlog`);
+    - в повторе — планируется следующий повтор этих сообщений, лог `warning`.
+    Устройства в обоих случаях не трогаются."""
+    with get_sync_session() as session:
+        deliveries = push_service.drop_moved_devices(session, deliveries)
     report = push_service.send_deliveries(deliveries)
     results = list(report.results)
     released = 0
+    series_ongoing = recovered = False
     now = datetime.now(UTC)
     with get_sync_session() as session:
         if attempt == 0:
-            released = push_service.release_claims(
-                session, {d.notification_id for d in report.unsent}
-            )
+            if report.error is not None:
+                series_ongoing = claimed_retried > 0 or push_service.has_release_backlog(session)
+                released = push_service.release_claims(session, report.releasable(), now=now)
+            elif claimed_retried:
+                recovered = not push_service.has_release_backlog(session)
         else:
-            results += [DeliveryResult(d, Outcome.batch_failed) for d in report.unsent]
+            results += [
+                DeliveryResult(d, Outcome.batch_failed, report.error) for d in report.unsent
+            ]
         applied = push_service.apply_results(session, results, now=now)
     _schedule_retries(applied.retries, attempt + 1, now)
     if report.error is not None:
-        logger.error(
+        first_failure = attempt == 0 and not series_ongoing
+        (logger.error if first_failure else logger.warning)(
             "push_send_batch_failed",
             attempt=attempt,
+            series_start=first_failure,
             unsent=len(report.unsent),
             released=released,
             **push_service.error_fields(report.error),
         )
+    elif recovered:
+        logger.info("push_send_recovered", retried=claimed_retried)
     return applied, report
 
 
@@ -161,7 +181,9 @@ def _dispatch() -> None:
             # Уведомления пачки уже помечены `sent` и закоммичены: сбой записи
             # ответов теряет только их push и не останавливает разбор следующих.
             try:
-                applied, report = _deliver(claimed.deliveries, attempt=0)
+                applied, report = _deliver(
+                    claimed.deliveries, attempt=0, claimed_retried=claimed.retried
+                )
             except Exception as exc:
                 totals.errors += 1
                 logger.error(
@@ -199,9 +221,23 @@ def _dispatch() -> None:
 # до этого момента не подтверждена и рестарт воркера не теряет её.
 @celery_app.task(name="retry_push_delivery", ignore_result=True, acks_late=False)
 def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: int) -> None:
-    """Повтор номер `attempt` отправки уведомления на устройства с временной ошибкой."""
+    """Повтор номер `attempt` отправки уведомления на устройства с временной ошибкой.
+
+    Под той же блокировкой, что и разбор: занят — тот же повтор переносится на
+    `RETRY_BUSY_COUNTDOWN` с, попытка не тратится."""
     if not firebase.push_enabled():
         return
+    with _single_dispatcher() as acquired:
+        if not acquired:
+            retry_push_delivery.apply_async(
+                args=[notification_id, device_ids, attempt],
+                countdown=push_service.RETRY_BUSY_COUNTDOWN,
+            )
+            return
+        _retry(notification_id, device_ids, attempt)
+
+
+def _retry(notification_id: str, device_ids: list[str], attempt: int) -> None:
     with get_sync_session() as session:
         deliveries = push_service.load_retry(
             session, uuid.UUID(notification_id), [uuid.UUID(d) for d in device_ids]

@@ -38,7 +38,7 @@ from typing import Any
 
 from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, exists, func, literal, or_, select, update
 from sqlalchemy.orm import Session
 
 from src.app.core import firebase
@@ -59,20 +59,29 @@ PUSH_TTL_SECONDS = int(PUSH_MAX_AGE.total_seconds())
 # шифрование aes128gcm добавляет ~100 байт.
 MAX_DATA_BYTES = 3584
 # Сообщений на вызов `messaging.send_each` (предел SDK — 500). SDK шлёт их пулом
-# потоков, поток на сообщение, через одну `requests`-сессию с пулом в 10
-# соединений: больше 10 сообщений за вызов — лишние TLS-соединения, которые
-# закрываются сразу после запроса. Устройств у пользователя тоже не больше 10,
-# поэтому уведомление целиком помещается в одну пачку.
+# потоков, поток на сообщение: предел держит число потоков на вызов и объём,
+# который успевает уйти до обнаружения сбоя всей пачки. Устройств у пользователя
+# не больше 10, поэтому уведомление целиком помещается в одну пачку. HTTP 500/503
+# SDK сам повторяет до 4 раз с паузой (urllib3 `Retry`), до нас доходит уже итог.
 FCM_MAX_MESSAGES_PER_CALL = 10
 # Устройство, которое не регистрировалось дольше, удаляет плановая очистка
 # (`cleanup_stale_push_devices`). Клиенты регистрируются при каждом запуске, живые
 # устройства обновляют `last_seen_at`.
 PUSH_DEVICE_MAX_IDLE = timedelta(days=60)
-# P7: задержки повторов (с) после временной ошибки FCM. ≤ 30 мин: отложенная
-# задача с `acks_late` в Redis-брокере переотдаётся по `visibility_timeout`
-# (1 ч), более долгая задержка дала бы дубль повтора. Сумма ~1,5 ч — в пределах
-# TTL; повтор, который вышел бы за 6 ч от создания уведомления, не планируется.
+# P7: задержки повторов (с) после HTTP-ответа FCM 429/500/503. ≤ 30 мин: воркер
+# держит отложенную задачу неподтверждённой до срока, а Redis-брокер переотдаёт
+# неподтверждённое по `visibility_timeout` (дефолт kombu — 1 ч, в celery_app не
+# переопределён): более долгая задержка дала бы дубль повтора. Сумма ~1,5 ч — в
+# пределах TTL; повтор, который вышел бы за 6 ч от создания уведомления, не
+# планируется.
 RETRY_COUNTDOWNS = (60, 300, 900, 1800, 1800)
+# Повтор, которому не досталась блокировка разбора, переносится на столько секунд.
+RETRY_BUSY_COUNTDOWN = 15
+# Пауза перед новой попыткой уведомления, вернувшегося в `pending` из-за сбоя FCM
+# целиком: возраст уведомления на момент сбоя, но от 1 до 5 мин (≈ удвоение от
+# попытки к попытке). Без паузы устойчивый сбой гонял бы те же строки каждые 10 с.
+RELEASE_COOLDOWN_MIN = timedelta(minutes=1)
+RELEASE_COOLDOWN_MAX = timedelta(minutes=5)
 
 # P6: у этих типов push схлопывается по смене, у остальных — по уведомлению.
 _SHIFT_TAG_PREFIXES = ("checklist_", "shift_")
@@ -81,18 +90,23 @@ _ELLIPSIS = "…"
 
 @dataclass(frozen=True, slots=True)
 class Delivery:
-    """Одно сообщение FCM: уведомление → устройство."""
+    """Одно сообщение FCM: уведомление → устройство. `user_id` — получатель
+    уведомления, перед отправкой устройство должно всё ещё принадлежать ему."""
 
     notification_id: uuid.UUID
     notification_created_at: datetime
     device_id: uuid.UUID
+    user_id: uuid.UUID
     message: Any  # messaging.Message
 
 
 class Outcome(enum.StrEnum):
     success = "success"
     remove = "remove"  # токен мёртв: удалить устройство
-    transient = "transient"  # временная ошибка FCM: failure_count += 1, повтор
+    transient = "transient"  # HTTP-ответ FCM 429/500/503: failure_count += 1, повтор
+    # Сеть до FCM без HTTP-ответа (таймаут, соединение): SDK отдаёт её по каждому
+    # сообщению, но это сбой всей пачки — отправка останавливается (`SendReport`).
+    network = "network"
     # `send_each` упал целиком при повторе (`retry_push_delivery`): следующий повтор,
     # устройство не трогается. В проходе Beat такие уведомления возвращаются в
     # `pending` (`release_claims`).
@@ -111,11 +125,19 @@ class DeliveryResult:
 @dataclass(slots=True)
 class SendReport:
     """Итог `send_deliveries`. `unsent` — сообщения, которые не ушли из-за сбоя
-    `send_each` целиком (`error`): пачка, на которой он случился, и все следующие."""
+    всей пачки (`error`: OAuth, сеть, исключение из `send_each`): сообщения этой
+    пачки без ответа FCM и все следующие пачки."""
 
     results: list[DeliveryResult] = field(default_factory=list)
     unsent: list[Delivery] = field(default_factory=list)
     error: BaseException | None = None
+
+    def releasable(self) -> set[uuid.UUID]:
+        """Уведомления, которые можно вернуть в `pending`: ни одно их сообщение не
+        получило ответа FCM. У частично отправленного уведомления неотправленные
+        сообщения теряются — возврат продублировал бы ушедшие (P2)."""
+        answered = {r.delivery.notification_id for r in self.results}
+        return {d.notification_id for d in self.unsent} - answered
 
 
 @dataclass(slots=True)
@@ -124,6 +146,8 @@ class ClaimResult:
     sent: int = 0
     skipped: int = 0
     errors: int = 0
+    # Захвачено повторно после сбоя FCM целиком (`push_processed_at` уже был).
+    retried: int = 0
     deliveries: list[Delivery] = field(default_factory=list)
 
 
@@ -235,6 +259,7 @@ def _deliveries_for(notification: Notification, devices: Iterable[PushDevice]) -
             notification_id=notification.id,
             notification_created_at=notification.created_at,
             device_id=device.id,
+            user_id=notification.user_id,
             message=build_message(device.token, data),
         )
         for device in devices
@@ -269,12 +294,28 @@ def claim_pending(session: Session, *, enabled: bool, now: datetime | None = Non
     получателя нет устройств → `skipped`; иначе `sent` и по сообщению на каждое
     устройство получателя, обоих приложений (P8). Сбой подготовки одного
     уведомления (чистый Python, без БД) помечает его `skipped` и не останавливает
-    пачку; статусы пишутся двумя UPDATE на пачку."""
+    пачку; статусы пишутся двумя UPDATE на пачку.
+
+    Уведомление, вернувшееся в `pending` после сбоя FCM целиком (`release_claims`
+    поставил `push_processed_at`), берётся снова только после паузы: возраст на
+    момент сбоя, от `RELEASE_COOLDOWN_MIN` до `RELEASE_COOLDOWN_MAX`."""
     now = now or datetime.now(UTC)
+    cooldown = func.least(
+        func.greatest(
+            Notification.push_processed_at - Notification.created_at, RELEASE_COOLDOWN_MIN
+        ),
+        RELEASE_COOLDOWN_MAX,
+    )
     notifications = list(
         session.execute(
             select(Notification)
-            .where(Notification.push_status == NotificationPushStatus.pending)
+            .where(
+                Notification.push_status == NotificationPushStatus.pending,
+                or_(
+                    Notification.push_processed_at.is_(None),
+                    Notification.push_processed_at < literal(now) - cooldown,
+                ),
+            )
             .order_by(Notification.created_at)
             .limit(PUSH_BATCH_SIZE)
             .with_for_update(skip_locked=True)
@@ -282,7 +323,10 @@ def claim_pending(session: Session, *, enabled: bool, now: datetime | None = Non
         .scalars()
         .all()
     )
-    result = ClaimResult(processed=len(notifications))
+    result = ClaimResult(
+        processed=len(notifications),
+        retried=sum(n.push_processed_at is not None for n in notifications),
+    )
     if not notifications:
         return result
 
@@ -361,6 +405,17 @@ def classify(exc: BaseException | None) -> Outcome:
     `QuotaExceededError` — `ResourceExhaustedError`."""
     if exc is None:
         return Outcome.success
+    if (
+        isinstance(
+            exc,
+            fb_exceptions.UnavailableError
+            | fb_exceptions.DeadlineExceededError
+            | fb_exceptions.UnknownError,
+        )
+        and getattr(exc, "http_response", None) is None
+    ):
+        # requests.Timeout / ConnectionError / ошибка без ответа: до FCM не дошли.
+        return Outcome.network
     if isinstance(exc, messaging.UnregisteredError | messaging.SenderIdMismatchError):
         return Outcome.remove
     if isinstance(exc, fb_exceptions.InvalidArgumentError):
@@ -399,14 +454,21 @@ def chunk_deliveries(deliveries: Sequence[Delivery]) -> list[list[Delivery]]:
 
 
 def send_deliveries(deliveries: Sequence[Delivery]) -> SendReport:
-    """Отправить сообщения пачками `send_each` (`chunk_deliveries`). Исключение из
-    `send_each` — сбой всей пачки (OAuth, сеть, учётные данные: SDK оборачивает их
-    в `UnknownError`) — останавливает отправку: следующие пачки упали бы так же.
+    """Отправить сообщения пачками `send_each` (`chunk_deliveries`).
+
+    Сбой всей пачки останавливает отправку — следующие пачки упали бы так же:
+    - OAuth-токен не обновился (`firebase.ensure_access_token` перед пачкой: иначе
+      токен обновлял бы каждый поток `send_each`, и сбой одного из них уронил бы
+      пачку, часть которой уже ушла);
+    - исключение из `send_each`;
+    - сетевая ошибка (`Outcome.network`) хотя бы у одного сообщения пачки.
     Логирует вызывающий — один раз за проход."""
     report = SendReport()
     chunks = chunk_deliveries(deliveries)
     for index, chunk in enumerate(chunks):
+        rest = [d for later in chunks[index + 1 :] for d in later]
         try:
+            firebase.ensure_access_token()
             batch = firebase.send_each([d.message for d in chunk])
             responses = list(batch.responses)
             if len(responses) != len(chunk):
@@ -414,20 +476,61 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> SendReport:
                 raise RuntimeError(msg)
         except Exception as exc:
             report.error = exc
-            report.unsent = [d for rest in chunks[index:] for d in rest]
+            report.unsent = chunk + rest
             return report
+        results = []
         for delivery, response in zip(chunk, responses, strict=True):
             error = None
             if not response.success:
                 error = response.exception or RuntimeError("FCM response without message id")
-            report.results.append(DeliveryResult(delivery, classify(error), error))
+            results.append(DeliveryResult(delivery, classify(error), error))
+        network = [r for r in results if r.outcome is Outcome.network]
+        report.results.extend(r for r in results if r.outcome is not Outcome.network)
+        if network:
+            report.error = network[0].error
+            report.unsent = [r.delivery for r in network] + rest
+            return report
     return report
 
 
-def release_claims(session: Session, notification_ids: Iterable[uuid.UUID]) -> int:
-    """Вернуть в `pending` уведомления, push которых не ушёл из-за сбоя `send_each`
-    целиком: захват пометил их `sent` до сети. Их повторит следующий проход, а
-    старше 6 ч он пометит `skipped` (P3). Не коммитит."""
+def drop_moved_devices(session: Session, deliveries: Sequence[Delivery]) -> list[Delivery]:
+    """Отбросить сообщения на устройства, которые после захвата удалены или перешли
+    к другому пользователю (вход под другим аккаунтом в том же браузере): чужое
+    уведомление туда не шлём. Один SELECT на пачку."""
+    if not deliveries:
+        return []
+    rows = session.execute(
+        select(PushDevice.id, PushDevice.user_id).where(
+            PushDevice.id.in_({d.device_id for d in deliveries})
+        )
+    ).tuples()
+    owners = {device_id: user_id for device_id, user_id in rows}
+    return [d for d in deliveries if owners.get(d.device_id) == d.user_id]
+
+
+def has_release_backlog(session: Session) -> bool:
+    """Есть уведомления, вернувшиеся в `pending` после сбоя FCM целиком: идёт серия
+    сбоев (для уровня лога — `error` только в её начале)."""
+    return bool(
+        session.execute(
+            select(
+                exists().where(
+                    Notification.push_status == NotificationPushStatus.pending,
+                    Notification.push_processed_at.is_not(None),
+                )
+            )
+        ).scalar()
+    )
+
+
+def release_claims(
+    session: Session, notification_ids: Iterable[uuid.UUID], *, now: datetime | None = None
+) -> int:
+    """Вернуть в `pending` уведомления, push которых не ушёл из-за сбоя FCM целиком:
+    захват пометил их `sent` до сети. `push_processed_at = now` — отметка сбоя:
+    `claim_pending` возьмёт их снова после паузы, а старше 6 ч пометит `skipped`
+    (P3). Не коммитит."""
+    now = now or datetime.now(UTC)
     ids = set(notification_ids)
     if not ids:
         return 0
@@ -437,7 +540,7 @@ def release_claims(session: Session, notification_ids: Iterable[uuid.UUID]) -> i
             Notification.id.in_(ids),
             Notification.push_status == NotificationPushStatus.sent,
         )
-        .values(push_status=NotificationPushStatus.pending, push_processed_at=None)
+        .values(push_status=NotificationPushStatus.pending, push_processed_at=now)
         .execution_options(synchronize_session=False)
     )
     return int(getattr(result, "rowcount", 0) or 0)

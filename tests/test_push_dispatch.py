@@ -9,16 +9,22 @@ Celery гоняются через отдельное синхронное по�
 import json
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
+from google.auth import exceptions as google_auth_exceptions
+from google.oauth2 import service_account
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core import firebase
+from src.app.core.celery_app import celery_app
 from src.app.core.security import hash_password
 from src.app.models.notification import Notification, NotificationPushStatus
 from src.app.models.push_device import PushApp, PushDevice, PushPlatform
@@ -40,6 +46,9 @@ class FakeFcm:
         self.errors: dict[str, BaseException] = {}
         self.errors_by_notification: dict[str, BaseException] = {}
         self.raise_error: BaseException | None = None
+        # OAuth: обновления токена google-auth (`ensure_access_token`) и их сбой.
+        self.refreshes = 0
+        self.oauth_error: BaseException | None = None
 
     def _error(self, message: Any) -> BaseException | None:
         notification_id = (message.data or {}).get("notification_id")
@@ -71,9 +80,31 @@ class FakeFcm:
 
 @pytest.fixture
 def fcm(monkeypatch: pytest.MonkeyPatch) -> FakeFcm:
+    """Граница SDK: `messaging.send_each` и обновление OAuth-токена google-auth.
+    Токен сбрасывается: приложение Firebase кэшируется на процесс, и токен из
+    прошлого теста иначе остался бы действительным."""
     fake = FakeFcm()
     monkeypatch.setattr(messaging, "send_each", fake)
+
+    def refresh(credential: Any, request: Any) -> None:
+        fake.refreshes += 1
+        if fake.oauth_error is not None:
+            raise fake.oauth_error
+        credential.token = "test-oauth-token"
+        credential.expiry = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
+
+    monkeypatch.setattr(service_account.Credentials, "refresh", refresh)
+    app = firebase.get_firebase_app()
+    if app is not None:
+        app.credential.get_credential().token = None
     return fake
+
+
+def _http(status: int) -> requests.Response:
+    """HTTP-ответ FCM: ошибка SDK без него — сетевая (`Outcome.network`)."""
+    response = requests.Response()
+    response.status_code = status
+    return response
 
 
 @pytest.fixture
@@ -86,6 +117,22 @@ def retries() -> Generator[MagicMock]:
 def _sync_session() -> Generator[None]:
     with patch("src.app.tasks.push.get_sync_session", get_sync_test_session):
         yield
+
+
+@contextmanager
+def _dispatch_lock_held() -> Generator[None]:
+    """Держать advisory-блокировку разбора из отдельной сессии (другой воркер)."""
+    holder = sync_test_session_factory()
+    try:
+        holder.execute(
+            select(
+                func.pg_advisory_xact_lock(func.hashtextextended(push_tasks.DISPATCH_LOCK_NAME, 0))
+            )
+        )
+        yield
+    finally:
+        holder.rollback()
+        holder.close()
 
 
 def _dispatch() -> None:
@@ -176,6 +223,18 @@ async def _reload_device(session: AsyncSession, device_id: uuid.UUID) -> PushDev
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
+
+
+async def _backdate_release(
+    session: AsyncSession, notification_ids: list[uuid.UUID], minutes: int
+) -> None:
+    """Сдвинуть отметку возврата в `pending` назад: пауза перед новой попыткой прошла."""
+    await session.execute(
+        update(Notification)
+        .where(Notification.id.in_(notification_ids))
+        .values(push_processed_at=datetime.now(UTC) - timedelta(minutes=minutes))
+    )
+    await session.commit()
 
 
 @pytest.mark.usefixtures("push_enabled")
@@ -343,13 +402,8 @@ class TestDispatch:
         assert sorted(m.data["title"] for m in fcm.messages) == ["первое", "третье"]
 
     @pytest.mark.parametrize(
-        "error",
-        [
-            fb_exceptions.UnknownError("credentials refresh failed"),
-            fb_exceptions.UnavailableError("network"),
-            ValueError("unexpected"),
-        ],
-        ids=["oauth", "network", "other"],
+        "failure",
+        ["oauth", "network_unavailable", "network_timeout", "send_each_raised"],
     )
     async def test_failed_fcm_batch_keeps_notifications_pending(
         self,
@@ -357,11 +411,12 @@ class TestDispatch:
         fcm: FakeFcm,
         retries: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
-        error: BaseException,
+        failure: str,
     ):
-        """`send_each` упал целиком: проход останавливается, уведомления остаются
-        `pending` (следующий проход их повторит), устройства не трогаются, повторы
-        не планируются, ошибка — один `error` за проход."""
+        """FCM недоступен для всей пачки — OAuth-токен не обновился, сеть (SDK отдаёт
+        её ошибкой по каждому сообщению, без HTTP-ответа) или исключение из
+        `send_each`: проход останавливается, уведомления снова `pending` с отметкой
+        времени, устройства не трогаются, Celery-повторов нет, `error` — один."""
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1", failure_count=2)
         notifications = [
@@ -369,29 +424,184 @@ class TestDispatch:
         ]
         log = MagicMock()
         monkeypatch.setattr(push_tasks, "logger", log)
-        fcm.raise_error = error
+        match failure:
+            case "oauth":
+                fcm.oauth_error = google_auth_exceptions.RefreshError("invalid_grant")
+            case "network_unavailable":
+                fcm.errors["token-1"] = fb_exceptions.UnavailableError("connection refused")
+            case "network_timeout":
+                fcm.errors["token-1"] = fb_exceptions.DeadlineExceededError("timed out")
+            case _:
+                fcm.raise_error = ValueError("unexpected")
 
         _dispatch()
 
-        assert len(fcm.calls) == 1
+        assert len(fcm.calls) == (0 if failure == "oauth" else 1)
         for notification in (notifications[0], notifications[-1]):
             saved_notification = await _reload_notification(db_session, notification.id)
             assert saved_notification.push_status == NotificationPushStatus.pending
-            assert saved_notification.push_processed_at is None
+        assert (await _reload_notification(db_session, notifications[0].id)).push_processed_at
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
         assert saved.failure_count == 2
         assert saved.last_error_at is None
         retries.assert_not_called()
-        errors = [c for c in log.error.call_args_list if c.args[0] == "push_send_batch_failed"]
-        assert len(errors) == 1
+        assert [c.args[0] for c in log.error.call_args_list] == ["push_send_batch_failed"]
 
-        fcm.raise_error = None
+        fcm.oauth_error = fcm.raise_error = None
+        fcm.errors.clear()
+        calls_before = len(fcm.calls)
         _dispatch()
+        # Возвращённые ждут паузу; уходят только 3 уведомления, до которых
+        # остановленный проход не дошёл.
+        assert [len(call) for call in fcm.calls[calls_before:]] == [3]
+        assert (await _reload_notification(db_session, notifications[0].id)).push_status == (
+            NotificationPushStatus.pending
+        )
 
+        await _backdate_release(db_session, [n.id for n in notifications], minutes=2)
+        _dispatch()
         assert (await _reload_notification(db_session, notifications[0].id)).push_status == (
             NotificationPushStatus.sent
         )
+
+    async def test_failure_series_logs_error_once_then_warning_then_recovery(
+        self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
+    ):
+        user = await _user(db_session)
+        await _device(db_session, user, "token-1")
+        notification = await _notification(db_session, user)
+        log = MagicMock()
+        monkeypatch.setattr(push_tasks, "logger", log)
+        fcm.errors["token-1"] = fb_exceptions.UnavailableError("connection refused")
+
+        _dispatch()
+        await _backdate_release(db_session, [notification.id], minutes=2)
+        _dispatch()
+        fcm.errors.clear()
+        await _backdate_release(db_session, [notification.id], minutes=2)
+        _dispatch()
+
+        assert [c.args[0] for c in log.error.call_args_list] == ["push_send_batch_failed"]
+        assert [c.args[0] for c in log.warning.call_args_list] == ["push_send_batch_failed"]
+        assert [
+            c.args[0]
+            for c in log.info.call_args_list
+            if c.args[0] != ("push_notifications_dispatched")
+        ] == ["push_send_recovered"]
+        assert (await _reload_notification(db_session, notification.id)).push_status == (
+            NotificationPushStatus.sent
+        )
+
+    @pytest.mark.parametrize(
+        ("age_at_release", "released_ago", "claimed"),
+        [
+            (timedelta(seconds=10), timedelta(seconds=50), False),  # пауза 1 мин
+            (timedelta(seconds=10), timedelta(seconds=70), True),
+            (timedelta(minutes=3), timedelta(minutes=2), False),  # пауза = возраст, 3 мин
+            (timedelta(minutes=3), timedelta(minutes=4), True),
+            (timedelta(hours=1), timedelta(minutes=4), False),  # пауза не больше 5 мин
+            (timedelta(hours=1), timedelta(minutes=6), True),
+        ],
+    )
+    async def test_release_cooldown_grows_from_1_to_5_minutes(
+        self,
+        db_session: AsyncSession,
+        fcm: FakeFcm,
+        age_at_release: timedelta,
+        released_ago: timedelta,
+        claimed: bool,
+    ):
+        user = await _user(db_session)
+        await _device(db_session, user, "token-1")
+        now = datetime.now(UTC)
+        released_at = now - released_ago
+        notification = await _notification(
+            db_session, user, created_at=released_at - age_at_release
+        )
+        await db_session.execute(
+            update(Notification)
+            .where(Notification.id == notification.id)
+            .values(push_processed_at=released_at)
+        )
+        await db_session.commit()
+
+        _dispatch()
+
+        assert (len(fcm.calls) == 1) is claimed
+
+    async def test_partial_network_failure_does_not_duplicate(
+        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    ):
+        """Сеть отказала части пачки. Уведомление, у которого хоть одно сообщение
+        получило ответ FCM, остаётся `sent` — возврат продублировал бы ушедшее;
+        уведомление без единого ответа возвращается в `pending`."""
+        first_user = await _user(db_session)
+        second_user = await _user(db_session)
+        reached = await _device(db_session, first_user, "token-ok")
+        lost = await _device(db_session, first_user, "token-lost")
+        await _device(db_session, second_user, "token-other")
+        partial = await _notification(db_session, first_user)
+        untouched = await _notification(db_session, second_user)
+        fcm.errors["token-lost"] = fb_exceptions.UnavailableError("connection reset")
+        fcm.errors["token-other"] = fb_exceptions.UnavailableError("connection reset")
+
+        _dispatch()
+
+        assert len(fcm.calls) == 1
+        assert (await _reload_notification(db_session, partial.id)).push_status == (
+            NotificationPushStatus.sent
+        )
+        assert (await _reload_notification(db_session, untouched.id)).push_status == (
+            NotificationPushStatus.pending
+        )
+        for device_id, last_success in ((reached.id, True), (lost.id, False)):
+            saved = await _reload_device(db_session, device_id)
+            assert saved is not None
+            assert saved.failure_count == 0
+            assert (saved.last_success_at is not None) is last_success
+        retries.assert_not_called()
+
+    async def test_oauth_token_refreshed_once_before_sending(
+        self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Токен обновляется до первой пачки и один раз, а не каждым потоком
+        `send_each`: сбой обновления не может уронить уже частично ушедшую пачку."""
+        monkeypatch.setattr(push_service, "FCM_MAX_MESSAGES_PER_CALL", 1)
+        user = await _user(db_session)
+        await _device(db_session, user, "token-1")
+        for _ in range(3):
+            await _notification(db_session, user)
+
+        _dispatch()
+
+        assert len(fcm.calls) == 3
+        assert fcm.refreshes == 1
+
+    async def test_device_moved_after_claim_is_not_sent(
+        self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Токен перешёл к другому пользователю между захватом и отправкой: чужое
+        уведомление на него не уходит."""
+        owner = await _user(db_session)
+        other = await _user(db_session)
+        moved = await _device(db_session, owner, "token-moved")
+        await _device(db_session, owner, "token-kept")
+        await _notification(db_session, owner)
+        real_claim = push_service.claim_pending
+
+        def claim_then_move(session: Any, **kw: Any) -> push_service.ClaimResult:
+            claimed = real_claim(session, **kw)
+            with get_sync_test_session() as other_session:
+                other_session.execute(
+                    update(PushDevice).where(PushDevice.id == moved.id).values(user_id=other.id)
+                )
+            return claimed
+
+        monkeypatch.setattr(push_service, "claim_pending", claim_then_move)
+        _dispatch()
+
+        assert fcm.tokens == ["token-kept"]
 
     async def test_failed_fcm_batch_after_ttl_skipped(
         self, db_session: AsyncSession, fcm: FakeFcm
@@ -412,7 +622,10 @@ class TestDispatch:
         await db_session.execute(
             update(Notification)
             .where(Notification.id == notification.id)
-            .values(created_at=datetime.now(UTC) - timedelta(hours=6, minutes=1))
+            .values(
+                created_at=datetime.now(UTC) - timedelta(hours=6, minutes=1),
+                push_processed_at=datetime.now(UTC) - timedelta(minutes=6),
+            )
         )
         await db_session.commit()
         fcm.raise_error = None
@@ -461,23 +674,12 @@ class TestDispatch:
         user = await _user(db_session)
         await _device(db_session, user, "token-1")
         notification = await _notification(db_session, user)
-        holder = sync_test_session_factory()
-        try:
-            holder.execute(
-                select(
-                    func.pg_advisory_xact_lock(
-                        func.hashtextextended(push_tasks.DISPATCH_LOCK_NAME, 0)
-                    )
-                )
-            )
+        with _dispatch_lock_held():
             _dispatch()
-            assert fcm.calls == []
-            assert (await _reload_notification(db_session, notification.id)).push_status == (
-                NotificationPushStatus.pending
-            )
-        finally:
-            holder.rollback()
-            holder.close()
+        assert fcm.calls == []
+        assert (await _reload_notification(db_session, notification.id)).push_status == (
+            NotificationPushStatus.pending
+        )
 
         _dispatch()
 
@@ -485,6 +687,25 @@ class TestDispatch:
         assert (await _reload_notification(db_session, notification.id)).push_status == (
             NotificationPushStatus.sent
         )
+
+    async def test_retry_waits_for_dispatch_lock(
+        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    ):
+        """Повтор выполняется под той же блокировкой, что и разбор: занята — тот же
+        повтор переносится, попытка не тратится, push не уходит."""
+        user = await _user(db_session)
+        device = await _device(db_session, user, "token-1")
+        notification = await _notification(db_session, user)
+        args = [str(notification.id), [str(device.id)], 2]
+
+        with _dispatch_lock_held():
+            push_tasks.retry_push_delivery(*args)
+
+        assert fcm.calls == []
+        assert retries.call_args.kwargs == {
+            "args": args,
+            "countdown": push_service.RETRY_BUSY_COUNTDOWN,
+        }
 
     def test_chunks_keep_notifications_whole(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Сообщения одного уведомления не делятся между пачками `send_each`."""
@@ -496,6 +717,7 @@ class TestDispatch:
                 notification_id=nid,
                 notification_created_at=now,
                 device_id=uuid.uuid4(),
+                user_id=uuid.uuid4(),
                 message=None,
             )
             for nid, devices in zip(notification_ids, (2, 2, 1), strict=True)
@@ -580,9 +802,9 @@ class TestFcmResponses:
     @pytest.mark.parametrize(
         "error",
         [
-            messaging.QuotaExceededError("quota"),
-            fb_exceptions.UnavailableError("unavailable"),
-            fb_exceptions.InternalError("internal"),
+            messaging.QuotaExceededError("quota", http_response=_http(429)),
+            fb_exceptions.UnavailableError("unavailable", http_response=_http(503)),
+            fb_exceptions.InternalError("internal", http_response=_http(500)),
         ],
         ids=["quota", "unavailable", "internal"],
     )
@@ -615,7 +837,9 @@ class TestFcmResponses:
         device = await _device(db_session, user, "token-1", failure_count=3)
         await _notification(db_session, user)
         throttled = await _notification(db_session, user)
-        fcm.errors_by_notification[str(throttled.id)] = messaging.QuotaExceededError("quota")
+        fcm.errors_by_notification[str(throttled.id)] = messaging.QuotaExceededError(
+            "quota", http_response=_http(429)
+        )
 
         _dispatch()
 
@@ -631,7 +855,10 @@ class TestFcmResponses:
     ):
         """Временные ошибки только считаются: минутный сбой FCM не сносит устройства."""
         device, notification = await self._send_one(
-            db_session, fcm, fb_exceptions.UnavailableError("unavailable"), failure_count=500
+            db_session,
+            fcm,
+            fb_exceptions.UnavailableError("unavailable", http_response=_http(503)),
+            failure_count=500,
         )
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
@@ -642,7 +869,9 @@ class TestFcmResponses:
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
     ):
         device, notification = await self._send_one(
-            db_session, fcm, fb_exceptions.UnavailableError("unavailable")
+            db_session,
+            fcm,
+            fb_exceptions.UnavailableError("unavailable", http_response=_http(503)),
         )
         kwargs = retries.call_args.kwargs
         retries.reset_mock()
@@ -663,7 +892,9 @@ class TestFcmResponses:
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
     ):
         device, notification = await self._send_one(
-            db_session, fcm, fb_exceptions.UnavailableError("unavailable")
+            db_session,
+            fcm,
+            fb_exceptions.UnavailableError("unavailable", http_response=_http(503)),
         )
         retries.reset_mock()
 
@@ -683,7 +914,9 @@ class TestFcmResponses:
         """`send_each` упал целиком при повторе: следующий повтор, устройство не
         трогается."""
         device, notification = await self._send_one(
-            db_session, fcm, fb_exceptions.UnavailableError("unavailable")
+            db_session,
+            fcm,
+            fb_exceptions.UnavailableError("unavailable", http_response=_http(503)),
         )
         retries.reset_mock()
         fcm.raise_error = fb_exceptions.UnknownError("oauth")
@@ -890,10 +1123,13 @@ class TestClassify:
             (None, Outcome.success),
             (messaging.UnregisteredError("x"), Outcome.remove),
             (messaging.SenderIdMismatchError("x"), Outcome.remove),
-            (messaging.QuotaExceededError("x"), Outcome.transient),
-            (fb_exceptions.UnavailableError("x"), Outcome.transient),
-            (fb_exceptions.InternalError("x"), Outcome.transient),
-            (fb_exceptions.DeadlineExceededError("x"), Outcome.transient),
+            (messaging.QuotaExceededError("x", http_response=_http(429)), Outcome.transient),
+            (fb_exceptions.UnavailableError("x", http_response=_http(503)), Outcome.transient),
+            (fb_exceptions.InternalError("x", http_response=_http(500)), Outcome.transient),
+            # Без HTTP-ответа — сеть (requests.Timeout / ConnectionError): сбой пачки.
+            (fb_exceptions.UnavailableError("x"), Outcome.network),
+            (fb_exceptions.DeadlineExceededError("x"), Outcome.network),
+            (fb_exceptions.UnknownError("x"), Outcome.network),
             (messaging.ThirdPartyAuthError("x"), Outcome.auth_error),
             (fb_exceptions.PermissionDeniedError("x"), Outcome.auth_error),
             (fb_exceptions.InvalidArgumentError("Message is too big"), Outcome.failed),
@@ -922,6 +1158,15 @@ class TestClassify:
 
 
 class TestRetryCountdown:
+    def test_delays_within_visibility_timeout(self):
+        """Отложенный повтор держится неподтверждённым до срока: задержка дольше
+        `visibility_timeout` Redis-брокера дала бы повторную выдачу и дубль."""
+        options = celery_app.conf.broker_transport_options or {}
+        visibility_timeout = options.get("visibility_timeout", 3600)  # дефолт kombu
+        assert max(*push_service.RETRY_COUNTDOWNS, push_service.RETRY_BUSY_COUNTDOWN) < (
+            visibility_timeout
+        )
+
     def test_schedule(self):
         now = datetime.now(UTC)
         delays = [

@@ -11,12 +11,14 @@
 """
 
 import base64
+import functools
 import json
 import threading
 from typing import Any, Literal
 
 import firebase_admin
 from firebase_admin import credentials, messaging
+from google.auth.transport import requests as google_requests
 
 from src.app.core.config import get_settings
 from src.app.core.logging import get_logger
@@ -124,6 +126,25 @@ def log_push_status(component: str) -> None:
         logger.warning("push_web_vapid_key_missing", component=component)
     else:
         logger.info("push_enabled", component=component)
+
+
+def ensure_access_token() -> None:
+    """Обновить OAuth-токен до отправки, если он истёк или истекает в ближайшие
+    ~4 мин (`valid` в google-auth). Иначе его обновлял бы каждый поток `send_each`, и
+    сбой обновления в одном потоке уронил бы вызов, часть сообщений которого уже
+    ушла: пачка стала бы «упала целиком», а возврат в `pending` — дублем. Здесь сбой
+    (OAuth, сеть, отозванный ключ) случается до первого сообщения — исключением.
+
+    Не `credential.get_access_token()`: он обновляет токен всегда, то есть ходил бы
+    в OAuth на каждую пачку. Таймаут — как у FCM, а не 120 с по умолчанию google-auth."""
+    app = get_firebase_app()
+    if app is None:
+        msg = "push is disabled: no Firebase credentials"
+        raise RuntimeError(msg)
+    google_credential = app.credential.get_credential()
+    if not google_credential.valid:
+        request = functools.partial(google_requests.Request(), timeout=FCM_HTTP_TIMEOUT_SECONDS)
+        google_credential.refresh(request)
 
 
 def send_each(messages: list[Any]) -> Any:
