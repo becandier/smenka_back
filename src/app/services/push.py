@@ -9,7 +9,7 @@
    заблокированными, пока идёт HTTP к FCM (иначе `POST /notifications/{id}/read`
    ждал бы таймаута FCM). Каждое уведомление — свой SAVEPOINT: сбой подготовки
    одного помечает его `skipped` и не останавливает пачку.
-2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` по ≤500 сообщений.
+2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` по ≤100 сообщений.
 3. `apply_results` — короткая транзакция по устройствам: удаление мёртвых токенов,
    `failure_count`, `last_success_at`; набор пар для повтора с бэкоффом.
 
@@ -55,8 +55,10 @@ PUSH_TTL_SECONDS = int(PUSH_MAX_AGE.total_seconds())
 # data в свой JSON для web push (`from`, `priority`, `fcmMessageId`, ~150 байт), а
 # шифрование aes128gcm добавляет ~100 байт.
 MAX_DATA_BYTES = 3584
-# Предел `messaging.send_each` за вызов.
-FCM_MAX_MESSAGES_PER_CALL = 500
+# Сообщений на вызов `messaging.send_each` (предел SDK — 500). SDK шлёт их пулом
+# потоков по потоку на сообщение: 100 ограничивает всплеск потоков и соединений
+# к FCM в процессе воркера.
+FCM_MAX_MESSAGES_PER_CALL = 100
 # P7: после стольких временных ошибок подряд устройство удаляется.
 MAX_CONSECUTIVE_FAILURES = 10
 # P7: задержки повторов (с) после временной ошибки FCM. ≤ 30 мин: отложенная
@@ -405,9 +407,9 @@ def _result(delivery: Delivery, outcome: Outcome, exc: BaseException | None) -> 
 
 
 def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
-    """Отправить сообщения пачками `send_each`. Сбой одной пачки (исключение из
-    `send_each`, например не получен OAuth-токен) помечает её сообщения `failed` и
-    не мешает остальным."""
+    """Отправить сообщения пачками `send_each` по `FCM_MAX_MESSAGES_PER_CALL`. Сбой
+    одной пачки (исключение из `send_each`, например не получен OAuth-токен)
+    помечает её сообщения `failed` и не мешает остальным."""
     results: list[DeliveryResult] = []
     for start in range(0, len(deliveries), FCM_MAX_MESSAGES_PER_CALL):
         chunk = list(deliveries[start : start + FCM_MAX_MESSAGES_PER_CALL])

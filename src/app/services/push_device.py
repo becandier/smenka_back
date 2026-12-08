@@ -91,6 +91,9 @@ async def register_device(
                 else_=None,
             ),
         },
+        # Конфликт по md5 при другом токене (коллизия) не должен переписать чужое
+        # устройство на текущего пользователя: такая вставка падает, а не угоняет push.
+        where=PushDevice.token == insert_stmt.excluded.token,
     ).returning(PushDevice)
     device = (await session.scalars(upsert, execution_options={"populate_existing": True})).one()
 

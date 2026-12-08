@@ -373,6 +373,38 @@ class TestDispatch:
         assert saved.failure_count == 2
         retries.assert_not_called()
 
+    async def test_send_chunks_isolated(
+        self, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Сообщения уходят пачками `send_each`; сбой одной пачки не задевает другую."""
+        monkeypatch.setattr(push_service, "FCM_MAX_MESSAGES_PER_CALL", 2)
+        now = datetime.now(UTC)
+        deliveries = [
+            push_service.Delivery(
+                notification_id=uuid.uuid4(),
+                notification_created_at=now,
+                device_id=uuid.uuid4(),
+                message=push_service.build_message(f"token-{i}", {"k": "v"}),
+            )
+            for i in range(3)
+        ]
+        real_call = FakeFcm.__call__
+        calls = 0
+
+        def first_chunk_fails(self: FakeFcm, messages: list[Any], **kw: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.calls.append(list(messages))
+                raise fb_exceptions.UnknownError("boom")
+            return real_call(self, messages, **kw)
+
+        monkeypatch.setattr(FakeFcm, "__call__", first_chunk_fails)
+        results = push_service.send_deliveries(deliveries)
+
+        assert [len(call) for call in fcm.calls] == [2, 1]
+        assert [r.outcome for r in results] == [Outcome.failed, Outcome.failed, Outcome.success]
+
 
 @pytest.mark.usefixtures("push_disabled")
 class TestDisabled:
