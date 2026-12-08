@@ -24,7 +24,6 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from src.app.core import firebase
 from src.app.core import redis as redis_module
 from src.app.core.config import get_settings
 from src.app.core.database import Base, get_session
@@ -398,22 +397,14 @@ def firebase_credentials_b64() -> str:
 
 
 @pytest.fixture
-def push_enabled(
-    monkeypatch: pytest.MonkeyPatch, firebase_credentials_b64: str
-) -> Generator[None]:
+def push_enabled(monkeypatch: pytest.MonkeyPatch, firebase_credentials_b64: str) -> None:
     """Push включён: учётные данные Firebase и VAPID-ключ заданы."""
     monkeypatch.setattr(settings, "firebase_credentials_b64", firebase_credentials_b64)
     monkeypatch.setattr(settings, "firebase_web_vapid_key", TEST_VAPID_KEY)
-    firebase.reset_firebase_app()
-    yield
-    firebase.reset_firebase_app()
 
 
 @pytest.fixture
-def push_disabled(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def push_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Push выключен: учётных данных нет (VAPID-ключ при этом задан)."""
     monkeypatch.setattr(settings, "firebase_credentials_b64", "")
     monkeypatch.setattr(settings, "firebase_web_vapid_key", TEST_VAPID_KEY)
-    firebase.reset_firebase_app()
-    yield
-    firebase.reset_firebase_app()

@@ -33,24 +33,23 @@ CredentialsStatus = Literal["ok", "missing", "invalid"]
 
 
 class PushCredentialsError(Exception):
-    """Учётные данные Firebase не разобрались. `reason` — без содержимого секрета."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+    """Учётные данные Firebase не разобрались. Текст — причина без содержимого секрета."""
 
 
 _lock = threading.Lock()
 _app: Any = None
-_initialized = False
+# `FIREBASE_CREDENTIALS_B64`, из которого создано `_app` (`None` — ещё не создавали).
+_app_raw: str | None = None
 
 
 def _load_credentials(raw: str) -> Any:
-    """base64 → JSON service account → `credentials.Certificate`.
+    """base64 → JSON service account → `credentials.Certificate`; `None` — данных нет.
 
     Пробелы и переводы строк внутри base64 отбрасываются: `base64` на Linux по
     умолчанию переносит строки через 76 символов."""
     compact = "".join(raw.split())
+    if not compact:
+        return None
     try:
         info = json.loads(base64.b64decode(compact, validate=True))
     except ValueError as exc:  # binascii.Error, JSONDecodeError, UnicodeDecodeError
@@ -65,24 +64,20 @@ def _load_credentials(raw: str) -> Any:
 
 def credentials_status() -> CredentialsStatus:
     """Проверка учётных данных без создания приложения Firebase."""
-    raw = get_settings().firebase_credentials_b64
-    if not raw.strip():
-        return "missing"
     try:
-        _load_credentials(raw)
+        cred = _load_credentials(get_settings().firebase_credentials_b64)
     except PushCredentialsError:
         return "invalid"
-    return "ok"
+    return "missing" if cred is None else "ok"
 
 
-def _init_app() -> Any:
-    raw = get_settings().firebase_credentials_b64
-    if not raw.strip():
-        return None
+def _init_app(raw: str) -> Any:
     try:
         cred = _load_credentials(raw)
     except PushCredentialsError as exc:
-        logger.error("push_credentials_invalid", reason=exc.reason)
+        logger.error("push_credentials_invalid", reason=str(exc))
+        return None
+    if cred is None:
         return None
     try:
         return firebase_admin.initialize_app(
@@ -94,24 +89,18 @@ def _init_app() -> Any:
 
 
 def get_firebase_app() -> Any:
-    """Приложение Firebase или `None`, если push выключен. Результат кэшируется на
-    процесс; сбросить — `reset_firebase_app()`."""
-    global _app, _initialized
+    """Приложение Firebase или `None`, если push выключен. Кэшируется на процесс и
+    пересоздаётся, если поменялся `FIREBASE_CREDENTIALS_B64`: в проде настройки
+    неизменны, в тестах их подменяют фикстуры."""
+    global _app, _app_raw
+    raw = get_settings().firebase_credentials_b64
     with _lock:
-        if not _initialized:
-            _app = _init_app()
-            _initialized = True
+        if raw != _app_raw:
+            if _app is not None:
+                firebase_admin.delete_app(_app)
+            _app = _init_app(raw)
+            _app_raw = raw
         return _app
-
-
-def reset_firebase_app() -> None:
-    """Забыть приложение: следующий вызов `get_firebase_app` перечитает настройки."""
-    global _app, _initialized
-    with _lock:
-        if _app is not None:
-            firebase_admin.delete_app(_app)
-        _app = None
-        _initialized = False
 
 
 def push_enabled() -> bool:

@@ -9,7 +9,6 @@ Celery гоняются через отдельное синхронное по�
 import json
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,9 +16,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session, sessionmaker
 
 from src.app.core.security import hash_password
 from src.app.models.notification import Notification, NotificationPushStatus
@@ -28,25 +26,9 @@ from src.app.models.user import User
 from src.app.services import push as push_service
 from src.app.services.push import Outcome
 from src.app.tasks import push as push_tasks
-from tests.conftest import TEST_DATABASE_URL_SYNC
+from tests.test_tasks import get_sync_test_session, sync_test_session_factory
 
 pytestmark = pytest.mark.db_real_commit
-
-sync_test_engine = create_engine(TEST_DATABASE_URL_SYNC, echo=False)
-sync_test_session_factory = sessionmaker(sync_test_engine, expire_on_commit=False)
-
-
-@contextmanager
-def get_sync_test_session() -> Generator[Session]:
-    session = sync_test_session_factory()
-    try:
-        yield session
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
 
 
 class FakeFcm:
@@ -766,21 +748,12 @@ class TestFcmResponses:
         await _notification(db_session, user)
         for device in devices:
             fcm.errors[device.token] = error
-        logged: list[tuple[str, dict[str, Any]]] = []
-
-        class _Recorder:
-            def error(self, event: str, **kw: Any) -> None:
-                logged.append((event, kw))
-
-            def info(self, event: str, **kw: Any) -> None: ...
-
-            def warning(self, event: str, **kw: Any) -> None: ...
-
-        monkeypatch.setattr(push_service, "logger", _Recorder())
+        log = MagicMock()
+        monkeypatch.setattr(push_service, "logger", log)
         _dispatch()
 
-        assert [event for event, _ in logged] == ["push_auth_failed"]
-        assert logged[0][1]["messages"] == 3
+        assert [c.args[0] for c in log.error.call_args_list] == ["push_auth_failed"]
+        assert log.error.call_args.kwargs["messages"] == 3
         for device in devices:
             saved = await _reload_device(db_session, device.id)
             assert saved is not None

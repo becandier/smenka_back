@@ -33,7 +33,7 @@ class PushError(Exception):
 def _token_matches(token: str) -> ColumnElement[bool]:
     # `md5(token)` — чтобы сработал уникальный индекс, сравнение целиком — защита
     # от коллизии md5.
-    return and_(func.md5(PushDevice.token) == func.md5(token), PushDevice.token == token)
+    return and_(func.md5(token) == TOKEN_KEY, PushDevice.token == token)
 
 
 async def register_device(
@@ -131,33 +131,30 @@ async def register_device(
     return device
 
 
-async def delete_device(session: AsyncSession, user_id: uuid.UUID, device_id: uuid.UUID) -> None:
-    """Удалить своё устройство. Чужое или несуществующее — 404 (существование чужого
-    не раскрывается). Не коммитит."""
+async def _delete_own(
+    session: AsyncSession, user_id: uuid.UUID, condition: ColumnElement[bool]
+) -> uuid.UUID | None:
     deleted = (
         await session.execute(
             delete(PushDevice)
-            .where(PushDevice.id == device_id, PushDevice.user_id == user_id)
-            .returning(PushDevice.id)
-            .execution_options(synchronize_session=False)
-        )
-    ).scalar_one_or_none()
-    if deleted is None:
-        raise PushError("PUSH_DEVICE_NOT_FOUND", "Устройство не найдено", 404)
-    logger.info("push_device_deleted", device_id=str(device_id), user_id=str(user_id))
-
-
-async def delete_device_by_token(session: AsyncSession, user_id: uuid.UUID, token: str) -> bool:
-    """Удалить устройство пользователя по токену (выход из аккаунта). Чужой или
-    неизвестный токен — тихо `False`. Не коммитит."""
-    deleted = (
-        await session.execute(
-            delete(PushDevice)
-            .where(_token_matches(token), PushDevice.user_id == user_id)
+            .where(condition, PushDevice.user_id == user_id)
             .returning(PushDevice.id)
             .execution_options(synchronize_session=False)
         )
     ).scalar_one_or_none()
     if deleted is not None:
         logger.info("push_device_deleted", device_id=str(deleted), user_id=str(user_id))
-    return deleted is not None
+    return deleted
+
+
+async def delete_device(session: AsyncSession, user_id: uuid.UUID, device_id: uuid.UUID) -> None:
+    """Удалить своё устройство. Чужое или несуществующее — 404 (существование чужого
+    не раскрывается). Не коммитит."""
+    if await _delete_own(session, user_id, PushDevice.id == device_id) is None:
+        raise PushError("PUSH_DEVICE_NOT_FOUND", "Устройство не найдено", 404)
+
+
+async def delete_device_by_token(session: AsyncSession, user_id: uuid.UUID, token: str) -> None:
+    """Удалить устройство пользователя по токену (выход из аккаунта). Чужой или
+    неизвестный токен — тихо. Не коммитит."""
+    await _delete_own(session, user_id, _token_matches(token))

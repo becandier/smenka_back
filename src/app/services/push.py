@@ -7,8 +7,8 @@
    `push_status='pending'` под `FOR UPDATE SKIP LOCKED`, переход в `sent`/`skipped`
    и подготовка сообщений. Коммит до сети: строки уведомлений не держатся
    заблокированными, пока идёт HTTP к FCM (иначе `POST /notifications/{id}/read`
-   ждал бы таймаута FCM). Каждое уведомление — свой SAVEPOINT: сбой подготовки
-   одного помечает его `skipped` и не останавливает пачку.
+   ждал бы таймаута FCM). Сбой подготовки одного уведомления помечает его
+   `skipped` и не останавливает пачку.
 2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` пачками из целых
    уведомлений. Если `send_each` упал целиком (OAuth, сеть, учётные данные),
    отправка останавливается, а неотправленные уведомления `release_claims`
@@ -29,7 +29,6 @@ import enum
 import json
 import traceback
 import uuid
-import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -49,9 +48,8 @@ from src.app.models.push_device import PushDevice
 
 logger = get_logger(__name__)
 
-# Пачка захвата: каждое уведомление — свой SAVEPOINT, а свыше 64 подтранзакций в
-# транзакции PostgreSQL переполняет кэш subxid в снапшотах (как в
-# `checklist_notification.DISPATCH_BATCH_SIZE`).
+# Пачка захвата: столько строк `notifications` держится под `FOR UPDATE` до коммита
+# захвата и столько уведомлений уходит за один цикл захват → отправка → ответы.
 PUSH_BATCH_SIZE = 64
 # P3: старше — `skipped` без отправки; столько же живёт сообщение в FCM (TTL).
 PUSH_MAX_AGE = timedelta(hours=6)
@@ -61,9 +59,11 @@ PUSH_TTL_SECONDS = int(PUSH_MAX_AGE.total_seconds())
 # шифрование aes128gcm добавляет ~100 байт.
 MAX_DATA_BYTES = 3584
 # Сообщений на вызов `messaging.send_each` (предел SDK — 500). SDK шлёт их пулом
-# потоков по потоку на сообщение: 100 ограничивает всплеск потоков и соединений
-# к FCM в процессе воркера.
-FCM_MAX_MESSAGES_PER_CALL = 100
+# потоков, поток на сообщение, через одну `requests`-сессию с пулом в 10
+# соединений: больше 10 сообщений за вызов — лишние TLS-соединения, которые
+# закрываются сразу после запроса. Устройств у пользователя тоже не больше 10,
+# поэтому уведомление целиком помещается в одну пачку.
+FCM_MAX_MESSAGES_PER_CALL = 10
 # Устройство, которое не регистрировалось дольше, удаляет плановая очистка
 # (`cleanup_stale_push_devices`). Клиенты регистрируются при каждом запуске, живые
 # устройства обновляют `last_seen_at`.
@@ -105,8 +105,7 @@ class Outcome(enum.StrEnum):
 class DeliveryResult:
     delivery: Delivery
     outcome: Outcome
-    error_type: str | None = None
-    error_code: str | None = None
+    error: BaseException | None = None
 
 
 @dataclass(slots=True)
@@ -128,19 +127,18 @@ class ClaimResult:
     deliveries: list[Delivery] = field(default_factory=list)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class RetryTarget:
     notification_created_at: datetime
-    device_ids: tuple[uuid.UUID, ...]
+    device_ids: list[uuid.UUID] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class ApplyResult:
     success: int = 0
     removed: int = 0
-    transient: int = 0
-    auth_errors: int = 0
-    failed: int = 0
+    transient: int = 0  # временная ошибка или сбой пачки при повторе: будет повтор
+    failed: int = 0  # ошибки учётных данных и прочие, без повтора
     retries: dict[uuid.UUID, RetryTarget] = field(default_factory=dict)
 
 
@@ -219,18 +217,15 @@ def build_message(token: str, data: dict[str, str]) -> Any:
     Адресация — `token` (registration token из `getToken`). В firebase-admin 7.8
     `Message.token` помечен устаревшим в пользу `fid` (Firebase Installation ID), но
     FID-регистрация клиентов вне scope `web_push`, а HTTP v1 по-прежнему принимает
-    `token`. Предупреждение глушится точечно, чтобы не засорять логи воркера."""
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", message="Message.token is deprecated", category=DeprecationWarning
-        )
-        return messaging.Message(
-            token=token,
-            data=data,
-            webpush=messaging.WebpushConfig(
-                headers={"TTL": str(PUSH_TTL_SECONDS), "Urgency": "high"},
-            ),
-        )
+    `token`. Его `DeprecationWarning` приписан этому модулю и фильтром Python по
+    умолчанию не выводится; в pytest он отфильтрован в `pyproject.toml`."""
+    return messaging.Message(
+        token=token,
+        data=data,
+        webpush=messaging.WebpushConfig(
+            headers={"TTL": str(PUSH_TTL_SECONDS), "Urgency": "high"},
+        ),
+    )
 
 
 def _deliveries_for(notification: Notification, devices: Iterable[PushDevice]) -> list[Delivery]:
@@ -267,25 +262,21 @@ def is_stale(created_at: datetime, now: datetime) -> bool:
     return created_at < now - PUSH_MAX_AGE
 
 
-def claim_pending(
-    session: Session,
-    *,
-    enabled: bool,
-    now: datetime | None = None,
-    limit: int = PUSH_BATCH_SIZE,
-) -> ClaimResult:
+def claim_pending(session: Session, *, enabled: bool, now: datetime | None = None) -> ClaimResult:
     """Захватить пачку `pending`-уведомлений и подготовить сообщения. Не коммитит.
 
     Переходы: push выключен (P4) или уведомление старше 6 ч (P3) → `skipped`; у
     получателя нет устройств → `skipped`; иначе `sent` и по сообщению на каждое
-    устройство получателя, обоих приложений (P8)."""
+    устройство получателя, обоих приложений (P8). Сбой подготовки одного
+    уведомления (чистый Python, без БД) помечает его `skipped` и не останавливает
+    пачку; статусы пишутся двумя UPDATE на пачку."""
     now = now or datetime.now(UTC)
     notifications = list(
         session.execute(
             select(Notification)
             .where(Notification.push_status == NotificationPushStatus.pending)
             .order_by(Notification.created_at)
-            .limit(limit)
+            .limit(PUSH_BATCH_SIZE)
             .with_for_update(skip_locked=True)
         )
         .scalars()
@@ -302,68 +293,41 @@ def claim_pending(
         if enabled
         else {}
     )
+    sent_ids: list[uuid.UUID] = []
+    skipped_ids: list[uuid.UUID] = []
     for notification in notifications:
-        # Идентификатор — до SAVEPOINT: после его отката объект истекает, а для
-        # лога и пометки нужно значение без похода в БД.
-        notification_id = notification.id
+        recipients = devices.get(notification.user_id)
+        if not recipients or is_stale(notification.created_at, now):
+            skipped_ids.append(notification.id)
+            continue
         try:
-            with session.begin_nested():
-                deliveries = _claim_one(notification, devices, enabled=enabled, now=now)
+            deliveries = _deliveries_for(notification, recipients)
         except Exception as exc:
             result.errors += 1
             logger.error(
                 "push_notification_failed",
-                notification_id=str(notification_id),
+                notification_id=str(notification.id),
                 **error_fields(exc),
             )
-            if _mark_skipped(session, notification, now, notification_id=notification_id):
-                result.skipped += 1
+            skipped_ids.append(notification.id)
             continue
-        if deliveries:
-            result.sent += 1
-            result.deliveries.extend(deliveries)
-        else:
-            result.skipped += 1
+        sent_ids.append(notification.id)
+        result.deliveries.extend(deliveries)
 
-    session.flush()
+    for status, ids in (
+        (NotificationPushStatus.sent, sent_ids),
+        (NotificationPushStatus.skipped, skipped_ids),
+    ):
+        if ids:
+            session.execute(
+                update(Notification)
+                .where(Notification.id.in_(ids))
+                .values(push_status=status, push_processed_at=now)
+                .execution_options(synchronize_session=False)
+            )
+    result.sent = len(sent_ids)
+    result.skipped = len(skipped_ids)
     return result
-
-
-def _claim_one(
-    notification: Notification,
-    devices: dict[uuid.UUID, list[PushDevice]],
-    *,
-    enabled: bool,
-    now: datetime,
-) -> list[Delivery]:
-    notification.push_processed_at = now
-    recipients = devices.get(notification.user_id, [])
-    if not enabled or is_stale(notification.created_at, now) or not recipients:
-        notification.push_status = NotificationPushStatus.skipped
-        return []
-    deliveries = _deliveries_for(notification, recipients)
-    notification.push_status = NotificationPushStatus.sent
-    return deliveries
-
-
-def _mark_skipped(
-    session: Session, notification: Notification, now: datetime, *, notification_id: uuid.UUID
-) -> bool:
-    """Пометить упавшее уведомление `skipped` вторым SAVEPOINT. Если и это не
-    удалось — оно остаётся `pending` и повторится следующим тиком (до 6 ч), а пачка
-    продолжает обрабатываться."""
-    try:
-        with session.begin_nested():
-            notification.push_status = NotificationPushStatus.skipped
-            notification.push_processed_at = now
-    except Exception as exc:
-        logger.error(
-            "push_notification_mark_failed",
-            notification_id=str(notification_id),
-            **error_fields(exc),
-        )
-        return False
-    return True
 
 
 # ─── Отправка и ответы FCM (P5, P7) ──────────────────────────────────────────
@@ -415,18 +379,6 @@ def classify(exc: BaseException | None) -> Outcome:
     return Outcome.failed
 
 
-def _result(delivery: Delivery, outcome: Outcome, exc: BaseException | None) -> DeliveryResult:
-    if exc is None:
-        return DeliveryResult(delivery, outcome)
-    code = getattr(exc, "code", None)
-    return DeliveryResult(
-        delivery,
-        outcome,
-        error_type=type(exc).__name__,
-        error_code=code if isinstance(code, str) else None,
-    )
-
-
 def chunk_deliveries(deliveries: Sequence[Delivery]) -> list[list[Delivery]]:
     """Пачки для `send_each` не больше `FCM_MAX_MESSAGES_PER_CALL` сообщений из
     целых уведомлений: сбой пачки целиком возвращает уведомление в `pending`, и
@@ -465,10 +417,10 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> SendReport:
             report.unsent = [d for rest in chunks[index:] for d in rest]
             return report
         for delivery, response in zip(chunk, responses, strict=True):
-            error = None if response.success else response.exception
-            if error is None and not response.success:
-                error = RuntimeError("FCM response without message id")
-            report.results.append(_result(delivery, classify(error), error))
+            error = None
+            if not response.success:
+                error = response.exception or RuntimeError("FCM response without message id")
+            report.results.append(DeliveryResult(delivery, classify(error), error))
     return report
 
 
@@ -541,47 +493,33 @@ def apply_results(
         )
     applied.removed = len(remove)
 
-    retry_devices: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
-    retry_created_at: dict[uuid.UUID, datetime] = {}
     auth_errors: list[DeliveryResult] = []
     failures: list[DeliveryResult] = []
     for item in results:
+        delivery = item.delivery
         match item.outcome:
             case Outcome.success:
                 applied.success += 1
             case Outcome.transient | Outcome.batch_failed:
                 applied.transient += 1
-                if item.delivery.device_id not in remove:
-                    retry_devices[item.delivery.notification_id].append(item.delivery.device_id)
-                    retry_created_at[item.delivery.notification_id] = (
-                        item.delivery.notification_created_at
-                    )
+                if delivery.device_id not in remove:
+                    applied.retries.setdefault(
+                        delivery.notification_id,
+                        RetryTarget(delivery.notification_created_at),
+                    ).device_ids.append(delivery.device_id)
             case Outcome.auth_error:
                 auth_errors.append(item)
             case Outcome.failed:
                 failures.append(item)
-    applied.auth_errors = len(auth_errors)
-    applied.failed = len(failures)
-    applied.retries = {
-        nid: RetryTarget(retry_created_at[nid], tuple(device_ids))
-        for nid, device_ids in retry_devices.items()
-    }
+    applied.failed = len(auth_errors) + len(failures)
 
-    if auth_errors:
-        logger.error(
-            "push_auth_failed",
-            messages=len(auth_errors),
-            error_type=auth_errors[0].error_type,
-            error_code=auth_errors[0].error_code,
-        )
-    if failures:
-        logger.warning(
-            "push_send_failed",
-            messages=len(failures),
-            error_type=failures[0].error_type,
-            error_code=failures[0].error_code,
-        )
-    session.flush()
+    for event, items, log in (
+        ("push_auth_failed", auth_errors, logger.error),
+        ("push_send_failed", failures, logger.warning),
+    ):
+        if items:
+            first = items[0].error
+            log(event, messages=len(items), **(error_fields(first) if first else {}))
     return applied
 
 

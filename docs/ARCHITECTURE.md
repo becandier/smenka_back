@@ -554,9 +554,10 @@ Beat-задачи ничего не вызывают и не замедляют�
 `push_dispatch_already_running`). Медленный FCM не копит параллельные разборы, которые
 заняли бы все слоты `celery worker -B` и задержали бы остальные Beat-задачи.
 
-**P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`, каждое уведомление —
-свой SAVEPOINT (как в `dispatch_due_jobs`): сбой подготовки помечает его `skipped`
-(лог `push_notification_failed`, без текста исключения), остальные идут дальше.
+**P2 — один раз.** Пачка ≤64 под `FOR UPDATE SKIP LOCKED`. Подготовка сообщений —
+чистый Python, без SAVEPOINT: сбой одного уведомления помечает его `skipped` (лог
+`push_notification_failed`, без текста исключения), остальные идут дальше; статусы
+`sent`/`skipped` пишутся двумя UPDATE на пачку.
 Транзакция захвата **коммитится до сети**: строки уведомлений не держатся
 заблокированными на время HTTP к FCM (иначе `POST /notifications/{id}/read` ждал бы
 таймаута FCM). Следствие — «не больше одного раза»: сбой воркера между захватом и
@@ -581,10 +582,11 @@ headers={"TTL": "21600", "Urgency": "high"}))`, без блока `notification`
 Бюджет JSON `data` — 3584 байта (лимит FCM 4096 минус обёртка FCM для web push и
 шифрование): не помещается — `payload` → `{}`, затем укорачивается `body`
 (в крайнем случае `title`) с многоточием. `Message.token` в firebase-admin 7.8
-помечен устаревшим в пользу `fid`; FID-регистрация вне scope, предупреждение
-заглушено точечно.
+помечен устаревшим в пользу `fid`; FID-регистрация вне scope, его `DeprecationWarning`
+фильтр Python по умолчанию не выводит, в pytest он отфильтрован в `pyproject.toml`.
 
-**P7 — ответы FCM** (`classify`). `send_each` по ≤100 сообщений (SDK шлёт пулом потоков, поток на сообщение) вне транзакции,
+**P7 — ответы FCM** (`classify`). `send_each` пачками до 10 сообщений из целых уведомлений вне транзакции (SDK шлёт пулом
+потоков, поток на сообщение, через `requests`-сессию с пулом в 10 соединений),
 таймаут HTTP 10 с (`httpTimeout`). Затем короткая транзакция по устройствам. Исход
 по устройству за прогон:
 - `UNREGISTERED`, `SENDER_ID_MISMATCH`, `INVALID_ARGUMENT` с нарушением поля
@@ -1100,7 +1102,7 @@ refresh-токену, в том числе уже отозванному: пов
 | `services/file_storage.py` | Файловое хранилище: политики категорий (`CATEGORY_POLICIES`), валидация размера/реального MIME, генерация ключа, реестр `files`, presigned URL, удаление, права по category (`FileError`); **shift_geo_photo_fallback:** категория `shift_geo_photo` (политика как у `checklist_photo`: загрузка — любой участник org, чтение — владелец/admin/owner org/super_admin) |
 | `services/user_preference.py` | Личные настройки (`PreferenceError`, `PREFERENCES_LIMIT`=200): `list_preferences` (опц. `prefix` через `starts_with`), `put_preference` (проверка лимита + upsert `ON CONFLICT DO UPDATE`), `delete_preference` (идемпотентно, 0/1) |
 | `services/notification.py` | Центр уведомлений (`NotificationError`): `create_notification`/`bulk_create_notifications` (без `commit` — вызывается производителем события в его транзакции; push подхватывается Beat по `push_status='pending'`), `list_notifications`/`count_unread`, `get_notification` (своё, иначе 404), `mark_read` (идемпотентно)/`mark_all_read` |
-| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, SAVEPOINT на уведомление, переход `sent`/`skipped`), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`send_each` пачками из целых уведомлений; сбой пачки целиком останавливает отправку), `release_claims` (неотправленные — обратно в `pending`), `classify` (ответ FCM → исход), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
+| `services/push.py` | **web_push**, sync (Celery): `claim_pending` (захват `pending` под `FOR UPDATE SKIP LOCKED`, переход `sent`/`skipped` двумя UPDATE на пачку), `build_data`/`push_tag`/`fit_data`/`build_message`, `chunk_deliveries`/`send_deliveries` (`send_each` пачками из целых уведомлений; сбой пачки целиком останавливает отправку), `release_claims` (неотправленные — обратно в `pending`), `classify` (ответ FCM → исход), `apply_results` (устройства: удаление по ответу о токене, `failure_count`/`last_error_at`, `last_success_at`; цели повтора), `delete_stale_devices` (60 дней без регистрации), `retry_countdown`/`load_retry` |
 | `services/push_device.py` | **web_push**, async (`PushError`): `register_device` (upsert по `md5(token)`, перенос, лимит 10, advisory-lock), `delete_device` (своё, иначе 404), `delete_device_by_token` (для logout) |
 | `services/employee_test.py` | Тестирование сотрудников (`TestError`): CRUD шаблонов + инварианты (`validate_template_payload` — единый `TEST_TEMPLATE_INVALID`), `validate_template_only` (сухая проверка); назначения (`assign_template` — upsert + уведомление `test_assigned` в той же транзакции, `list_template_assignments`/`list_org_assignments`/`delete_assignment`, `get_latest_submitted_attempt_ids` — `DISTINCT ON`, для `TestAssignmentOut.last_attempt_id`); прохождение (`start_attempt`/`submit_attempt`/`compute_awarded` — all-or-nothing грейдинг); `get_attempt_review` (админский разбор попытки) |
 | `services/entitlements.py` | **tariffs:** слой энтайтлментов (`SubscriptionError`, `EffectiveStatus`, `PlanFeature`, `LimitKind`, `GRACE_DAYS`, `EXPIRING_SOON_DAYS`(7)): `compute_effective_status`/`grace_ends_at`/`days_left`/`period_reference` (чистые функции от дат через общий `_resolve`), `is_expiring_soon` (единый источник правды для «истекает в ближайшие N дней» — переиспользован в `list_admin_subscriptions` (`expiring_soon`) и `get_summary` (`expiring_in_7_days`), чтобы фильтр реестра и счётчик сводки не расходились), `get_plan`/`get_active_plan`/`get_subscription`/`get_effective_plan`, `count_employees`/`count_locations`, три проверки `require_active_subscription`/`require_feature`/`require_capacity` (вызываются из сервисов сразу после ролевых guard'ов — НЕ FastAPI `Depends()`, см. docstring модуля), `create_subscription_for_org` (автосоздание при `POST /organizations`) |

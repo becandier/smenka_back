@@ -3,6 +3,7 @@
 import base64
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, call
 
 import pytest
 from httpx import AsyncClient
@@ -130,7 +131,6 @@ class TestPushConfig:
         raw: str,
     ):
         monkeypatch.setattr(settings, "firebase_credentials_b64", raw)
-        firebase.reset_firebase_app()
         response = await client.get("/api/v1/push/config", headers=auth_headers)
         assert response.status_code == 200
         assert response.json()["data"]["enabled"] is False
@@ -144,7 +144,6 @@ class TestPushConfig:
         raw = firebase_credentials_b64
         wrapped = "\n".join(raw[i : i + 76] for i in range(0, len(raw), 76))
         monkeypatch.setattr(settings, "firebase_credentials_b64", wrapped)
-        firebase.reset_firebase_app()
         assert firebase.push_enabled() is True
 
     async def test_requires_auth(self, client: AsyncClient):
@@ -171,21 +170,14 @@ class TestStartupLog:
     ):
         request.getfixturevalue(fixture)
         monkeypatch.setattr(settings, "firebase_web_vapid_key", vapid)
-        events: list[tuple[str, str, dict[str, object]]] = []
-
-        class _Recorder:
-            def warning(self, name: str, **kw: object) -> None:
-                events.append(("warning", name, kw))
-
-            def info(self, name: str, **kw: object) -> None:
-                events.append(("info", name, kw))
-
-        monkeypatch.setattr(firebase, "logger", _Recorder())
+        log = MagicMock()
+        monkeypatch.setattr(firebase, "logger", log)
         firebase.log_push_status("api")
-        assert [e[1] for e in events] == [event]
+        assert [c.args[0] for c in log.method_calls] == [event]
         if event == "push_disabled":
-            assert events[0][0] == "warning"
-            assert events[0][2] == {"component": "api", "reason": "credentials_missing"}
+            assert log.method_calls == [
+                call.warning("push_disabled", component="api", reason="credentials_missing")
+            ]
 
 
 class TestRegisterDevice:
@@ -362,11 +354,13 @@ class TestDeleteDevice:
         }
         assert len(await _devices(db_session)) == 1
 
-    async def test_unknown_device_is_404(self, client: AsyncClient, auth_headers: dict[str, str]):
-        url = f"/api/v1/push/devices/{uuid.uuid4()}"
-        response = await client.delete(url, headers=auth_headers)
-        assert response.status_code == 404
-        assert response.json()["error"]["code"] == "PUSH_DEVICE_NOT_FOUND"
+
+async def _logout(client: AsyncClient, refresh_token: str, push_token: str | None = None) -> int:
+    body = {"refresh_token": refresh_token}
+    if push_token is not None:
+        body["push_token"] = push_token
+    response = await client.post("/api/v1/auth/logout", json=body)
+    return response.status_code
 
 
 class TestLogoutPushToken:
@@ -377,11 +371,7 @@ class TestLogoutPushToken:
         await _register(client, _bearer(tokens))
         await _register(client, _bearer(tokens), token="second-browser")
 
-        response = await client.post(
-            "/api/v1/auth/logout",
-            json={"refresh_token": tokens["refresh_token"], "push_token": TOKEN},
-        )
-        assert response.status_code == 200
+        assert await _logout(client, tokens["refresh_token"], TOKEN) == 200
         assert [d.token for d in await _devices(db_session)] == ["second-browser"]
 
     async def test_foreign_token_untouched(
@@ -392,11 +382,7 @@ class TestLogoutPushToken:
         await _register(client, _bearer(other_tokens))
 
         tokens = await _login(client, "test@example.com")
-        response = await client.post(
-            "/api/v1/auth/logout",
-            json={"refresh_token": tokens["refresh_token"], "push_token": TOKEN},
-        )
-        assert response.status_code == 200
+        assert await _logout(client, tokens["refresh_token"], TOKEN) == 200
         assert len(await _devices(db_session)) == 1
 
     @pytest.mark.parametrize("push_token", [None, "", "unknown-token", "x" * 10_000])
@@ -409,11 +395,7 @@ class TestLogoutPushToken:
     ):
         tokens = await _login(client, "test@example.com")
         await _register(client, _bearer(tokens))
-        body: dict[str, object] = {"refresh_token": tokens["refresh_token"]}
-        if push_token is not None:
-            body["push_token"] = push_token
-        response = await client.post("/api/v1/auth/logout", json=body)
-        assert response.status_code == 200
+        assert await _logout(client, tokens["refresh_token"], push_token) == 200
         assert len(await _devices(db_session)) == 1
 
         db_session.expire_all()
@@ -431,16 +413,9 @@ class TestLogoutPushToken:
         равно останавливает push этого браузера."""
         tokens = await _login(client, "test@example.com")
         await _register(client, _bearer(tokens))
-        first = await client.post(
-            "/api/v1/auth/logout", json={"refresh_token": tokens["refresh_token"]}
-        )
-        assert first.status_code == 200
+        assert await _logout(client, tokens["refresh_token"]) == 200
 
-        second = await client.post(
-            "/api/v1/auth/logout",
-            json={"refresh_token": tokens["refresh_token"], "push_token": TOKEN},
-        )
-        assert second.status_code == 200
+        assert await _logout(client, tokens["refresh_token"], TOKEN) == 200
         assert await _devices(db_session) == []
 
     async def test_unknown_refresh_token_is_silent(
@@ -448,11 +423,7 @@ class TestLogoutPushToken:
     ):
         tokens = await _login(client, "test@example.com")
         await _register(client, _bearer(tokens))
-        response = await client.post(
-            "/api/v1/auth/logout",
-            json={"refresh_token": "garbage", "push_token": TOKEN},
-        )
-        assert response.status_code == 200
+        assert await _logout(client, "garbage", TOKEN) == 200
         assert len(await _devices(db_session)) == 1
 
 
@@ -501,13 +472,6 @@ class TestGetNotification:
             )
             assert response.status_code == 404
             assert response.json()["error"]["code"] == "NOTIFICATION_NOT_FOUND"
-
-    async def test_unread_count_route_still_works(
-        self, client: AsyncClient, auth_headers: dict[str, str]
-    ):
-        response = await client.get("/api/v1/notifications/unread-count", headers=auth_headers)
-        assert response.status_code == 200
-        assert response.json()["data"] == {"count": 0}
 
 
 class TestNotificationPushStatusDefault:

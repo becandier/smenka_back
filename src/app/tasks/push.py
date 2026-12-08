@@ -32,6 +32,7 @@ from src.app.core.logging import get_logger
 from src.app.services import push as push_service
 from src.app.services.push import (
     ApplyResult,
+    ClaimResult,
     Delivery,
     DeliveryResult,
     Outcome,
@@ -59,11 +60,18 @@ class _Totals:
     transient: int = 0
     failed: int = 0
 
+    def add_claimed(self, claimed: ClaimResult) -> None:
+        self.processed += claimed.processed
+        self.sent += claimed.sent
+        self.skipped += claimed.skipped
+        self.errors += claimed.errors
+        self.messages += len(claimed.deliveries)
+
     def add_applied(self, applied: ApplyResult) -> None:
         self.success += applied.success
         self.removed += applied.removed
         self.transient += applied.transient
-        self.failed += applied.failed + applied.auth_errors
+        self.failed += applied.failed
 
 
 @contextmanager
@@ -147,14 +155,8 @@ def _dispatch() -> None:
     totals = _Totals()
     for _ in range(DISPATCH_MAX_BATCHES):
         with get_sync_session() as session:
-            claimed = push_service.claim_pending(
-                session, enabled=enabled, limit=push_service.PUSH_BATCH_SIZE
-            )
-        totals.processed += claimed.processed
-        totals.sent += claimed.sent
-        totals.skipped += claimed.skipped
-        totals.errors += claimed.errors
-        totals.messages += len(claimed.deliveries)
+            claimed = push_service.claim_pending(session, enabled=enabled)
+        totals.add_claimed(claimed)
         if claimed.deliveries:
             # Уведомления пачки уже помечены `sent` и закоммичены: сбой записи
             # ответов теряет только их push и не останавливает разбор следующих.
@@ -215,7 +217,7 @@ def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: in
         success=applied.success,
         removed=applied.removed,
         transient=applied.transient,
-        failed=applied.failed + applied.auth_errors,
+        failed=applied.failed,
     )
 
 

@@ -293,11 +293,12 @@ async def logout(
     остановить push на этом браузере. Чужой или неизвестный токен — тихо."""
     result = await session.execute(select(RefreshToken).where(RefreshToken.token == refresh_token))
     db_token = result.scalar_one_or_none()
-    if db_token is not None and not db_token.revoked:
-        db_token.revoked = True
-        await session.flush()
-    if db_token is not None and push_token:
-        await push_device_service.delete_device_by_token(session, db_token.user_id, push_token)
+    if db_token is not None:
+        if not db_token.revoked:
+            db_token.revoked = True
+            await session.flush()
+        if push_token:
+            await push_device_service.delete_device_by_token(session, db_token.user_id, push_token)
     logger.info("user_logged_out")
 
 
