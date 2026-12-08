@@ -273,6 +273,17 @@ async def _backdate_release(
     await session.commit()
 
 
+def _in_6h() -> str:
+    """`deadline` для прямого вызова `retry_push_delivery`: срок ещё не прошёл."""
+    return (datetime.now(UTC) + push_service.PUSH_MAX_AGE).isoformat()
+
+
+async def _deadline(session: AsyncSession, notification_id: uuid.UUID) -> str:
+    """`deadline`, который планировщик повтора передаёт в задачу: created_at + 6 ч."""
+    saved = await _reload_notification(session, notification_id)
+    return (saved.created_at + push_service.PUSH_MAX_AGE).isoformat()
+
+
 @pytest.mark.usefixtures("push_enabled")
 class TestDispatch:
     async def test_sends_to_all_devices_of_recipient(
@@ -718,14 +729,20 @@ class TestDispatch:
         )
 
     async def test_retry_waits_for_dispatch_lock(
-        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+        self,
+        db_session: AsyncSession,
+        fcm: FakeFcm,
+        retries: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """Повтор выполняется под той же блокировкой, что и разбор: занята — тот же
-        повтор переносится, попытка не тратится, push не уходит."""
+        повтор с тем же сроком переносится, попытка не тратится, push не уходит."""
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1")
         notification = await _notification(db_session, user)
-        args = [str(notification.id), [str(device.id)], 2]
+        args = [str(notification.id), [str(device.id)], 2, _in_6h()]
+        log = MagicMock()
+        monkeypatch.setattr(push_tasks, "logger", log)
 
         with _dispatch_lock_held():
             push_tasks.retry_push_delivery(*args)
@@ -735,6 +752,30 @@ class TestDispatch:
             "args": args,
             "countdown": push_service.RETRY_BUSY_COUNTDOWN,
         }
+        assert [c.args[0] for c in log.info.call_args_list] == ["push_retry_deferred"]
+
+    async def test_retry_past_deadline_not_deferred(
+        self,
+        db_session: AsyncSession,
+        fcm: FakeFcm,
+        retries: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Срок вышел (6 ч от создания уведомления): повтор не переносится даже при
+        занятой блокировке и не отправляется."""
+        user = await _user(db_session)
+        device = await _device(db_session, user, "token-1")
+        notification = await _notification(db_session, user)
+        expired = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        log = MagicMock()
+        monkeypatch.setattr(push_tasks, "logger", log)
+
+        with _dispatch_lock_held():
+            push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 3, expired)
+
+        assert fcm.calls == []
+        retries.assert_not_called()
+        assert [c.args[0] for c in log.info.call_args_list] == ["push_retry_expired"]
 
     def test_chunks_keep_notifications_whole(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Сообщения одного уведомления не делятся между пачками `send_each`."""
@@ -779,7 +820,7 @@ class TestDisabled:
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1")
         notification = await _notification(db_session, user)
-        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1, _in_6h())
         assert fcm.calls == []
 
 
@@ -950,7 +991,12 @@ class TestFcmResponses:
         assert saved.last_error_at is not None
         retries.assert_called_once()
         assert retries.call_args.kwargs == {
-            "args": [str(notification.id), [str(device.id)], 1],
+            "args": [
+                str(notification.id),
+                [str(device.id)],
+                1,
+                await _deadline(db_session, notification.id),
+            ],
             "countdown": push_service.RETRY_COUNTDOWNS[0],
         }
 
@@ -975,7 +1021,12 @@ class TestFcmResponses:
         assert saved.failure_count == 0
         assert saved.last_success_at is not None
         retries.assert_called_once()
-        assert retries.call_args.kwargs["args"] == [str(throttled.id), [str(device.id)], 1]
+        assert retries.call_args.kwargs["args"] == [
+            str(throttled.id),
+            [str(device.id)],
+            1,
+            await _deadline(db_session, throttled.id),
+        ]
 
     async def test_transient_errors_never_remove_device(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
@@ -990,7 +1041,12 @@ class TestFcmResponses:
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
         assert saved.failure_count == 501
-        assert retries.call_args.kwargs["args"] == [str(notification.id), [str(device.id)], 1]
+        assert retries.call_args.kwargs["args"] == [
+            str(notification.id),
+            [str(device.id)],
+            1,
+            await _deadline(db_session, notification.id),
+        ]
 
     async def test_retry_success_resets_counter(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
@@ -1025,10 +1081,15 @@ class TestFcmResponses:
         )
         retries.reset_mock()
 
-        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1, _in_6h())
 
         assert retries.call_args.kwargs == {
-            "args": [str(notification.id), [str(device.id)], 2],
+            "args": [
+                str(notification.id),
+                [str(device.id)],
+                2,
+                await _deadline(db_session, notification.id),
+            ],
             "countdown": push_service.RETRY_COUNTDOWNS[1],
         }
         saved = await _reload_device(db_session, device.id)
@@ -1048,10 +1109,15 @@ class TestFcmResponses:
         retries.reset_mock()
         fcm.raise_error = fb_exceptions.UnknownError("oauth")
 
-        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1, _in_6h())
 
         assert retries.call_args.kwargs == {
-            "args": [str(notification.id), [str(device.id)], 2],
+            "args": [
+                str(notification.id),
+                [str(device.id)],
+                2,
+                await _deadline(db_session, notification.id),
+            ],
             "countdown": push_service.RETRY_COUNTDOWNS[1],
         }
         saved = await _reload_device(db_session, device.id)
@@ -1074,7 +1140,7 @@ class TestFcmResponses:
         device.user_id = other.id
         await db_session.commit()
 
-        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1, _in_6h())
         assert fcm.calls == []
 
     async def test_retry_skips_stale_notification(self, db_session: AsyncSession, fcm: FakeFcm):
@@ -1083,7 +1149,7 @@ class TestFcmResponses:
         notification = await _notification(
             db_session, user, created_at=datetime.now(UTC) - timedelta(hours=7)
         )
-        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1, _in_6h())
         assert fcm.calls == []
 
     @pytest.mark.parametrize(

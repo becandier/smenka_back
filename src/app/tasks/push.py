@@ -148,9 +148,15 @@ def _schedule_retries(retries: dict[uuid.UUID, RetryTarget], attempt: int, now: 
                 attempt=attempt,
             )
             continue
+        deadline = target.notification_created_at + push_service.PUSH_MAX_AGE
         try:
             retry_push_delivery.apply_async(
-                args=[str(notification_id), [str(d) for d in target.device_ids], attempt],
+                args=[
+                    str(notification_id),
+                    [str(d) for d in target.device_ids],
+                    attempt,
+                    deadline.isoformat(),
+                ],
                 countdown=countdown,
             )
         except Exception as exc:
@@ -220,17 +226,29 @@ def _dispatch() -> None:
 # Подтверждение приходит при старте выполнения, отложенная до `countdown` задача
 # до этого момента не подтверждена и рестарт воркера не теряет её.
 @celery_app.task(name="retry_push_delivery", ignore_result=True, acks_late=False)
-def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: int) -> None:
+def retry_push_delivery(
+    notification_id: str, device_ids: list[str], attempt: int, deadline: str
+) -> None:
     """Повтор номер `attempt` отправки уведомления на устройства с временной ошибкой.
 
-    Под той же блокировкой, что и разбор: занят — тот же повтор переносится на
-    `RETRY_BUSY_COUNTDOWN` с, попытка не тратится."""
+    `deadline` (ISO-8601) — `created_at` уведомления + 6 ч: позже повтор не нужен и
+    не переносится. Под той же блокировкой, что и разбор: занят — тот же повтор
+    переносится на `RETRY_BUSY_COUNTDOWN` с, попытка не тратится."""
+    if datetime.now(UTC) >= datetime.fromisoformat(deadline):
+        logger.info("push_retry_expired", notification_id=notification_id, attempt=attempt)
+        return
     if not firebase.push_enabled():
         return
     with _single_dispatcher() as acquired:
         if not acquired:
+            logger.info(
+                "push_retry_deferred",
+                notification_id=notification_id,
+                attempt=attempt,
+                countdown=push_service.RETRY_BUSY_COUNTDOWN,
+            )
             retry_push_delivery.apply_async(
-                args=[notification_id, device_ids, attempt],
+                args=[notification_id, device_ids, attempt, deadline],
                 countdown=push_service.RETRY_BUSY_COUNTDOWN,
             )
             return
