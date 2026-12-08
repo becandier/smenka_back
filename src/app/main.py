@@ -14,6 +14,7 @@ from starlette.responses import Response
 
 from src.app.api.v1.router import router as v1_router
 from src.app.core.config import get_settings
+from src.app.core.firebase import log_push_status
 from src.app.core.logging import get_logger, setup_logging
 from src.app.core.rate_limit import limiter
 from src.app.core.sentry import init_sentry
@@ -35,6 +36,7 @@ from src.app.services.organization_role import RoleError
 from src.app.services.overtime import OvertimeError
 from src.app.services.payroll import PayrollError
 from src.app.services.penalty import PenaltyError
+from src.app.services.push_device import PushError
 from src.app.services.shift import ShiftError
 from src.app.services.user_preference import PreferenceError
 from src.app.services.work_schedule import WorkScheduleError
@@ -54,6 +56,7 @@ init_sentry()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("app_started")
+    log_push_status("api")
     yield
     logger.info("app_stopped")
 
@@ -494,6 +497,14 @@ async def overtime_error_handler(request: Request, exc: OvertimeError) -> JSONRe
 
 @app.exception_handler(NotificationError)
 async def notification_error_handler(request: Request, exc: NotificationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=ApiResponse.fail(exc.code, exc.message).model_dump(),
+    )
+
+
+@app.exception_handler(PushError)
+async def push_error_handler(request: Request, exc: PushError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
         content=ApiResponse.fail(exc.code, exc.message).model_dump(),

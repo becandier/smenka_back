@@ -157,11 +157,13 @@ async def refresh(body: RefreshRequest, session: SessionDep) -> ApiResponse:
     "/logout",
     summary="Выход",
     description=(
-        "Отзывает refresh_token. Access_token продолжает работать до истечения срока (30 мин)."
+        "Отзывает refresh_token. Access_token продолжает работать до истечения срока (30 мин). "
+        "push_token (необязательно) — удалить push-устройство этого браузера, если оно "
+        "принадлежит пользователю refresh_token."
     ),
 )
 async def logout(body: LogoutRequest, session: SessionDep) -> ApiResponse:
-    await auth_service.logout(session, body.refresh_token)
+    await auth_service.logout(session, body.refresh_token, push_token=body.push_token)
     await session.commit()
     return ApiResponse.success(MessageResponse(message="Вы вышли из системы").model_dump())
 
