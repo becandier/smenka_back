@@ -499,12 +499,13 @@ def drop_moved_devices(session: Session, deliveries: Sequence[Delivery]) -> list
     уведомление туда не шлём. Один SELECT на пачку."""
     if not deliveries:
         return []
+    # `.all()`: у `Result` есть `keys()`, и `dict(result)` принял бы его за mapping.
     rows = session.execute(
         select(PushDevice.id, PushDevice.user_id).where(
             PushDevice.id.in_({d.device_id for d in deliveries})
         )
     ).tuples()
-    owners = {device_id: user_id for device_id, user_id in rows}
+    owners = dict(rows.all())
     return [d for d in deliveries if owners.get(d.device_id) == d.user_id]
 
 
