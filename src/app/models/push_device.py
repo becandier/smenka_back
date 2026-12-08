@@ -67,9 +67,12 @@ class PushDevice(Base):
     last_success_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    # Подряд неудачных отправок с временной ошибкой FCM (QUOTA_EXCEEDED,
-    # UNAVAILABLE, INTERNAL и т.п.). Успех обнуляет, 10 подряд — устройство удаляется.
+    # Мониторинг: подряд неудачных прогонов с временной ошибкой FCM (QUOTA_EXCEEDED,
+    # UNAVAILABLE, INTERNAL, таймаут) и время последней. Успех обнуляет счётчик.
+    # Временные ошибки устройство не удаляют: удаление — только по ответу FCM о
+    # самом токене и плановой очисткой по `last_seen_at`.
     failure_count: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # Уникальность токена — по md5, а не по самому тексту: токен допускается до 4096

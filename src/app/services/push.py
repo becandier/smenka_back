@@ -9,9 +9,13 @@
    заблокированными, пока идёт HTTP к FCM (иначе `POST /notifications/{id}/read`
    ждал бы таймаута FCM). Каждое уведомление — свой SAVEPOINT: сбой подготовки
    одного помечает его `skipped` и не останавливает пачку.
-2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` по ≤100 сообщений.
+2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` пачками из целых
+   уведомлений. Если `send_each` упал целиком (OAuth, сеть, учётные данные),
+   отправка останавливается, а неотправленные уведомления `release_claims`
+   возвращает в `pending` — их повторит следующий проход в пределах 6 ч.
 3. `apply_results` — короткая транзакция по устройствам: удаление мёртвых токенов,
-   `failure_count`, `last_success_at`; набор пар для повтора с бэкоффом.
+   `failure_count`/`last_error_at`, `last_success_at`; набор пар для повтора с
+   бэкоффом. Временные ошибки устройство не удаляют.
 
 Видны только закоммиченные уведомления (P1): Beat читает их своей транзакцией,
 откаченная транзакция создателя push не даёт. Уведомление переходит из `pending`
@@ -30,6 +34,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
 from typing import Any
 
 from firebase_admin import exceptions as fb_exceptions
@@ -59,8 +64,10 @@ MAX_DATA_BYTES = 3584
 # потоков по потоку на сообщение: 100 ограничивает всплеск потоков и соединений
 # к FCM в процессе воркера.
 FCM_MAX_MESSAGES_PER_CALL = 100
-# P7: после стольких временных ошибок подряд устройство удаляется.
-MAX_CONSECUTIVE_FAILURES = 10
+# Устройство, которое не регистрировалось дольше, удаляет плановая очистка
+# (`cleanup_stale_push_devices`). Клиенты регистрируются при каждом запуске, живые
+# устройства обновляют `last_seen_at`.
+PUSH_DEVICE_MAX_IDLE = timedelta(days=60)
 # P7: задержки повторов (с) после временной ошибки FCM. ≤ 30 мин: отложенная
 # задача с `acks_late` в Redis-брокере переотдаётся по `visibility_timeout`
 # (1 ч), более долгая задержка дала бы дубль повтора. Сумма ~1,5 ч — в пределах
@@ -86,8 +93,9 @@ class Outcome(enum.StrEnum):
     success = "success"
     remove = "remove"  # токен мёртв: удалить устройство
     transient = "transient"  # временная ошибка FCM: failure_count += 1, повтор
-    # `send_each` упал целиком временной ошибкой (например, не выдан OAuth-токен):
-    # повтор, но без `failure_count` — устройство тут ни при чём.
+    # `send_each` упал целиком при повторе (`retry_push_delivery`): следующий повтор,
+    # устройство не трогается. В проходе Beat такие уведомления возвращаются в
+    # `pending` (`release_claims`).
     batch_failed = "batch_failed"
     auth_error = "auth_error"  # учётные данные/конфигурация: только лог
     failed = "failed"  # прочие ошибки: лог, без повтора
@@ -99,6 +107,16 @@ class DeliveryResult:
     outcome: Outcome
     error_type: str | None = None
     error_code: str | None = None
+
+
+@dataclass(slots=True)
+class SendReport:
+    """Итог `send_deliveries`. `unsent` — сообщения, которые не ушли из-за сбоя
+    `send_each` целиком (`error`): пачка, на которой он случился, и все следующие."""
+
+    results: list[DeliveryResult] = field(default_factory=list)
+    unsent: list[Delivery] = field(default_factory=list)
+    error: BaseException | None = None
 
 
 @dataclass(slots=True)
@@ -409,14 +427,33 @@ def _result(delivery: Delivery, outcome: Outcome, exc: BaseException | None) -> 
     )
 
 
-def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
-    """Отправить сообщения пачками `send_each` по `FCM_MAX_MESSAGES_PER_CALL`. Сбой
-    одной пачки (исключение из `send_each`) не мешает остальным. Её сообщения
-    помечаются `batch_failed`, если исключение временное: SDK оборачивает в
-    `UnknownError` любую ошибку получения OAuth-токена. Иначе — `failed`."""
-    results: list[DeliveryResult] = []
-    for start in range(0, len(deliveries), FCM_MAX_MESSAGES_PER_CALL):
-        chunk = list(deliveries[start : start + FCM_MAX_MESSAGES_PER_CALL])
+def chunk_deliveries(deliveries: Sequence[Delivery]) -> list[list[Delivery]]:
+    """Пачки для `send_each` не больше `FCM_MAX_MESSAGES_PER_CALL` сообщений из
+    целых уведомлений: сбой пачки целиком возвращает уведомление в `pending`, и
+    часть его сообщений не должна при этом уже уйти. Сообщения одного уведомления
+    идут подряд (так их собирает `claim_pending`); уведомление больше лимита
+    (не бывает: устройств не больше 10) уходит отдельной пачкой."""
+    chunks: list[list[Delivery]] = []
+    current: list[Delivery] = []
+    for _, group in groupby(deliveries, key=lambda d: d.notification_id):
+        items = list(group)
+        if current and len(current) + len(items) > FCM_MAX_MESSAGES_PER_CALL:
+            chunks.append(current)
+            current = []
+        current.extend(items)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def send_deliveries(deliveries: Sequence[Delivery]) -> SendReport:
+    """Отправить сообщения пачками `send_each` (`chunk_deliveries`). Исключение из
+    `send_each` — сбой всей пачки (OAuth, сеть, учётные данные: SDK оборачивает их
+    в `UnknownError`) — останавливает отправку: следующие пачки упали бы так же.
+    Логирует вызывающий — один раз за проход."""
+    report = SendReport()
+    chunks = chunk_deliveries(deliveries)
+    for index, chunk in enumerate(chunks):
         try:
             batch = firebase.send_each([d.message for d in chunk])
             responses = list(batch.responses)
@@ -424,35 +461,47 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> list[DeliveryResult]:
                 msg = "FCM batch response size mismatch"
                 raise RuntimeError(msg)
         except Exception as exc:
-            logger.error("push_send_batch_failed", messages=len(chunk), **error_fields(exc))
-            outcome = (
-                Outcome.batch_failed if classify(exc) is Outcome.transient else Outcome.failed
-            )
-            results.extend(_result(d, outcome, exc) for d in chunk)
-            continue
+            report.error = exc
+            report.unsent = [d for rest in chunks[index:] for d in rest]
+            return report
         for delivery, response in zip(chunk, responses, strict=True):
             error = None if response.success else response.exception
             if error is None and not response.success:
                 error = RuntimeError("FCM response without message id")
-            results.append(_result(delivery, classify(error), error))
-    return results
+            report.results.append(_result(delivery, classify(error), error))
+    return report
+
+
+def release_claims(session: Session, notification_ids: Iterable[uuid.UUID]) -> int:
+    """Вернуть в `pending` уведомления, push которых не ушёл из-за сбоя `send_each`
+    целиком: захват пометил их `sent` до сети. Их повторит следующий проход, а
+    старше 6 ч он пометит `skipped` (P3). Не коммитит."""
+    ids = set(notification_ids)
+    if not ids:
+        return 0
+    result = session.execute(
+        update(Notification)
+        .where(
+            Notification.id.in_(ids),
+            Notification.push_status == NotificationPushStatus.sent,
+        )
+        .values(push_status=NotificationPushStatus.pending, push_processed_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 def apply_results(
-    session: Session,
-    results: Sequence[DeliveryResult],
-    *,
-    now: datetime | None = None,
-    count_failures: bool = True,
+    session: Session, results: Sequence[DeliveryResult], *, now: datetime | None = None
 ) -> ApplyResult:
     """Применить ответы FCM к устройствам (P7). Не коммитит.
 
-    По устройству за прогон: есть «мёртвый токен» — удалить; есть успех —
-    `last_success_at`, `failure_count = 0`; иначе есть временная ошибка —
-    `failure_count += 1`, на 10-й подряд устройство удаляется. Счётчик растёт один
-    раз за прогон, а не за каждое сообщение: пачка уведомлений во время сбоя FCM не
-    должна сразу выбивать устройство. `count_failures=False` — прогон повтора:
-    повтор того же уведомления не считается новой неудачной отправкой.
+    По устройству за прогон: есть ответ о самом токене (`UNREGISTERED`, неверный
+    токен, `SENDER_ID_MISMATCH`) — удалить; есть успех — `last_success_at`,
+    `failure_count = 0`; иначе есть временная ошибка — `failure_count += 1` и
+    `last_error_at` (один раз за прогон, для мониторинга). Временные ошибки
+    устройство не удаляют: минутный сбой FCM не должен снести устройства всех
+    пользователей.
 
     Повтор планируется на каждое сообщение с временной ошибкой, если устройство
     не удалено, — в том числе когда другое сообщение на это устройство в том же
@@ -466,9 +515,7 @@ def apply_results(
 
     remove = {d for d, o in outcomes.items() if Outcome.remove in o}
     success = {d for d, o in outcomes.items() if Outcome.success in o} - remove
-    transient: set[uuid.UUID] = set()
-    if count_failures:
-        transient = {d for d, o in outcomes.items() if Outcome.transient in o} - remove - success
+    transient = {d for d, o in outcomes.items() if Outcome.transient in o} - remove - success
 
     if remove:
         session.execute(
@@ -485,29 +532,14 @@ def apply_results(
             .values(last_success_at=now, failure_count=0)
             .execution_options(synchronize_session=False)
         )
-    exhausted: set[uuid.UUID] = set()
     if transient:
-        rows = session.execute(
+        session.execute(
             update(PushDevice)
             .where(PushDevice.id.in_(transient))
-            .values(failure_count=PushDevice.failure_count + 1)
-            .returning(PushDevice.id, PushDevice.failure_count)
+            .values(failure_count=PushDevice.failure_count + 1, last_error_at=now)
             .execution_options(synchronize_session=False)
-        ).all()
-        exhausted = {row.id for row in rows if row.failure_count >= MAX_CONSECUTIVE_FAILURES}
-        if exhausted:
-            session.execute(
-                delete(PushDevice)
-                .where(PushDevice.id.in_(exhausted))
-                .execution_options(synchronize_session=False)
-            )
-            for device_id in exhausted:
-                logger.info(
-                    "push_device_removed", device_id=str(device_id), reason="too_many_failures"
-                )
-        applied.removed += len(exhausted)
-    applied.removed += len(remove)
-    gone = remove | exhausted
+        )
+    applied.removed = len(remove)
 
     retry_devices: dict[uuid.UUID, list[uuid.UUID]] = defaultdict(list)
     retry_created_at: dict[uuid.UUID, datetime] = {}
@@ -519,7 +551,7 @@ def apply_results(
                 applied.success += 1
             case Outcome.transient | Outcome.batch_failed:
                 applied.transient += 1
-                if item.delivery.device_id not in gone:
+                if item.delivery.device_id not in remove:
                     retry_devices[item.delivery.notification_id].append(item.delivery.device_id)
                     retry_created_at[item.delivery.notification_id] = (
                         item.delivery.notification_created_at
@@ -551,6 +583,18 @@ def apply_results(
         )
     session.flush()
     return applied
+
+
+def delete_stale_devices(session: Session, *, now: datetime | None = None) -> int:
+    """Удалить устройства, которые не регистрировались дольше
+    `PUSH_DEVICE_MAX_IDLE`. Не коммитит."""
+    now = now or datetime.now(UTC)
+    result = session.execute(
+        delete(PushDevice)
+        .where(PushDevice.last_seen_at < now - PUSH_DEVICE_MAX_IDLE)
+        .execution_options(synchronize_session=False)
+    )
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 # ─── Повтор после временной ошибки (P7) ──────────────────────────────────────

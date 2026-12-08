@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -360,44 +360,117 @@ class TestDispatch:
         }
         assert sorted(m.data["title"] for m in fcm.messages) == ["первое", "третье"]
 
-    async def test_failed_fcm_batch_retried_without_penalty(
-        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    @pytest.mark.parametrize(
+        "error",
+        [
+            fb_exceptions.UnknownError("credentials refresh failed"),
+            fb_exceptions.UnavailableError("network"),
+            ValueError("unexpected"),
+        ],
+        ids=["oauth", "network", "other"],
+    )
+    async def test_failed_fcm_batch_keeps_notifications_pending(
+        self,
+        db_session: AsyncSession,
+        fcm: FakeFcm,
+        retries: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        error: BaseException,
     ):
-        """`send_each` упал целиком временной ошибкой (SDK оборачивает сбой
-        получения OAuth-токена в `UnknownError`): уведомление остаётся `sent`,
-        устройство не наказывается, повтор запланирован."""
+        """`send_each` упал целиком: проход останавливается, уведомления остаются
+        `pending` (следующий проход их повторит), устройства не трогаются, повторы
+        не планируются, ошибка — один `error` за проход."""
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1", failure_count=2)
-        notification = await _notification(db_session, user)
-        fcm.raise_error = fb_exceptions.UnknownError("credentials refresh failed")
+        notifications = [
+            await _notification(db_session, user) for _ in range(push_service.PUSH_BATCH_SIZE + 3)
+        ]
+        log = MagicMock()
+        monkeypatch.setattr(push_tasks, "logger", log)
+        fcm.raise_error = error
 
         _dispatch()
 
-        assert (await _reload_notification(db_session, notification.id)).push_status == (
+        assert len(fcm.calls) == 1
+        for notification in (notifications[0], notifications[-1]):
+            saved_notification = await _reload_notification(db_session, notification.id)
+            assert saved_notification.push_status == NotificationPushStatus.pending
+            assert saved_notification.push_processed_at is None
+        saved = await _reload_device(db_session, device.id)
+        assert saved is not None
+        assert saved.failure_count == 2
+        assert saved.last_error_at is None
+        retries.assert_not_called()
+        errors = [c for c in log.error.call_args_list if c.args[0] == "push_send_batch_failed"]
+        assert len(errors) == 1
+
+        fcm.raise_error = None
+        _dispatch()
+
+        assert (await _reload_notification(db_session, notifications[0].id)).push_status == (
             NotificationPushStatus.sent
         )
-        saved = await _reload_device(db_session, device.id)
-        assert saved is not None
-        assert saved.failure_count == 2
-        assert retries.call_args.kwargs == {
-            "args": [str(notification.id), [str(device.id)], 1],
-            "countdown": push_service.RETRY_COUNTDOWNS[0],
-        }
 
-    async def test_failed_fcm_batch_non_transient_not_retried(
-        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    async def test_failed_fcm_batch_after_ttl_skipped(
+        self, db_session: AsyncSession, fcm: FakeFcm
     ):
+        """Уведомление, которое не ушло из-за сбоя FCM, повторяется в пределах 6 ч,
+        а после — `skipped` без отправки."""
         user = await _user(db_session)
-        device = await _device(db_session, user, "token-1", failure_count=2)
-        await _notification(db_session, user)
-        fcm.raise_error = ValueError("messages must not contain more than 500 elements.")
+        await _device(db_session, user, "token-1")
+        notification = await _notification(
+            db_session, user, created_at=datetime.now(UTC) - timedelta(hours=5, minutes=59)
+        )
+        fcm.raise_error = fb_exceptions.UnknownError("oauth")
+        _dispatch()
+        assert (await _reload_notification(db_session, notification.id)).push_status == (
+            NotificationPushStatus.pending
+        )
 
+        await db_session.execute(
+            update(Notification)
+            .where(Notification.id == notification.id)
+            .values(created_at=datetime.now(UTC) - timedelta(hours=6, minutes=1))
+        )
+        await db_session.commit()
+        fcm.raise_error = None
         _dispatch()
 
-        saved = await _reload_device(db_session, device.id)
-        assert saved is not None
-        assert saved.failure_count == 2
-        retries.assert_not_called()
+        assert len(fcm.calls) == 1
+        assert (await _reload_notification(db_session, notification.id)).push_status == (
+            NotificationPushStatus.skipped
+        )
+
+    async def test_failed_second_chunk_releases_only_unsent(
+        self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Первая пачка `send_each` ушла, вторая упала: уведомления первой — `sent`,
+        второй — снова `pending`."""
+        monkeypatch.setattr(push_service, "FCM_MAX_MESSAGES_PER_CALL", 2)
+        user = await _user(db_session)
+        await _device(db_session, user, "token-1")
+        first, second, third = [await _notification(db_session, user) for _ in range(3)]
+        real_call = FakeFcm.__call__
+
+        def second_call_fails(self: FakeFcm, messages: list[Any], **kw: Any) -> Any:
+            if len(self.calls) == 1:
+                self.calls.append(list(messages))
+                raise fb_exceptions.UnknownError("boom")
+            return real_call(self, messages, **kw)
+
+        monkeypatch.setattr(FakeFcm, "__call__", second_call_fails)
+        _dispatch()
+
+        assert [len(call) for call in fcm.calls] == [2, 1]
+        statuses = [
+            (await _reload_notification(db_session, n.id)).push_status
+            for n in (first, second, third)
+        ]
+        assert statuses == [
+            NotificationPushStatus.sent,
+            NotificationPushStatus.sent,
+            NotificationPushStatus.pending,
+        ]
 
     async def test_dispatch_skips_when_already_running(
         self, db_session: AsyncSession, fcm: FakeFcm
@@ -431,40 +504,27 @@ class TestDispatch:
             NotificationPushStatus.sent
         )
 
-    async def test_send_chunks_isolated(
-        self, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Сообщения уходят пачками `send_each`; сбой одной пачки не задевает другую."""
-        monkeypatch.setattr(push_service, "FCM_MAX_MESSAGES_PER_CALL", 2)
+    def test_chunks_keep_notifications_whole(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Сообщения одного уведомления не делятся между пачками `send_each`."""
+        monkeypatch.setattr(push_service, "FCM_MAX_MESSAGES_PER_CALL", 3)
         now = datetime.now(UTC)
+        notification_ids = [uuid.uuid4() for _ in range(3)]
         deliveries = [
             push_service.Delivery(
-                notification_id=uuid.uuid4(),
+                notification_id=nid,
                 notification_created_at=now,
                 device_id=uuid.uuid4(),
-                message=push_service.build_message(f"token-{i}", {"k": "v"}),
+                message=None,
             )
-            for i in range(3)
+            for nid, devices in zip(notification_ids, (2, 2, 1), strict=True)
+            for _ in range(devices)
         ]
-        real_call = FakeFcm.__call__
-        calls = 0
 
-        def first_chunk_fails(self: FakeFcm, messages: list[Any], **kw: Any) -> Any:
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                self.calls.append(list(messages))
-                raise fb_exceptions.UnknownError("boom")
-            return real_call(self, messages, **kw)
+        chunks = push_service.chunk_deliveries(deliveries)
 
-        monkeypatch.setattr(FakeFcm, "__call__", first_chunk_fails)
-        results = push_service.send_deliveries(deliveries)
-
-        assert [len(call) for call in fcm.calls] == [2, 1]
-        assert [r.outcome for r in results] == [
-            Outcome.batch_failed,
-            Outcome.batch_failed,
-            Outcome.success,
+        assert [[d.notification_id for d in chunk] for chunk in chunks] == [
+            [notification_ids[0]] * 2,
+            [notification_ids[1]] * 2 + [notification_ids[2]],
         ]
 
 
@@ -556,6 +616,7 @@ class TestFcmResponses:
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
         assert saved.failure_count == 5
+        assert saved.last_error_at is not None
         retries.assert_called_once()
         assert retries.call_args.kwargs == {
             "args": [str(notification.id), [str(device.id)], 1],
@@ -583,17 +644,17 @@ class TestFcmResponses:
         retries.assert_called_once()
         assert retries.call_args.kwargs["args"] == [str(throttled.id), [str(device.id)], 1]
 
-    async def test_tenth_failure_removes_device(
+    async def test_transient_errors_never_remove_device(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
     ):
-        device, _ = await self._send_one(
-            db_session,
-            fcm,
-            messaging.QuotaExceededError("quota"),
-            failure_count=push_service.MAX_CONSECUTIVE_FAILURES - 1,
+        """Временные ошибки только считаются: минутный сбой FCM не сносит устройства."""
+        device, notification = await self._send_one(
+            db_session, fcm, fb_exceptions.UnavailableError("unavailable"), failure_count=500
         )
-        assert await _reload_device(db_session, device.id) is None
-        retries.assert_not_called()
+        saved = await _reload_device(db_session, device.id)
+        assert saved is not None
+        assert saved.failure_count == 501
+        assert retries.call_args.kwargs["args"] == [str(notification.id), [str(device.id)], 1]
 
     async def test_retry_success_resets_counter(
         self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
@@ -632,8 +693,27 @@ class TestFcmResponses:
         }
         saved = await _reload_device(db_session, device.id)
         assert saved is not None
-        # Повтор того же уведомления не считается новой неудачной отправкой:
-        # иначе цепочка повторов во время сбоя FCM выбивала бы живые устройства.
+        assert saved.failure_count == 2
+
+    async def test_retry_batch_failure_schedules_next_attempt(
+        self, db_session: AsyncSession, fcm: FakeFcm, retries: MagicMock
+    ):
+        """`send_each` упал целиком при повторе: следующий повтор, устройство не
+        трогается."""
+        device, notification = await self._send_one(
+            db_session, fcm, fb_exceptions.UnavailableError("unavailable")
+        )
+        retries.reset_mock()
+        fcm.raise_error = fb_exceptions.UnknownError("oauth")
+
+        push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
+
+        assert retries.call_args.kwargs == {
+            "args": [str(notification.id), [str(device.id)], 2],
+            "countdown": push_service.RETRY_COUNTDOWNS[1],
+        }
+        saved = await _reload_device(db_session, device.id)
+        assert saved is not None
         assert saved.failure_count == 1
 
     def test_retry_task_acks_before_execution(self):
@@ -706,6 +786,30 @@ class TestFcmResponses:
             assert saved is not None
             assert saved.failure_count == 0
         retries.assert_not_called()
+
+
+class TestCleanupStaleDevices:
+    async def test_removes_devices_idle_for_60_days(self, db_session: AsyncSession):
+        user = await _user(db_session)
+        now = datetime.now(UTC)
+        stale = await _device(db_session, user, "token-stale")
+        fresh = await _device(db_session, user, "token-fresh")
+        await db_session.execute(
+            update(PushDevice)
+            .where(PushDevice.id == stale.id)
+            .values(last_seen_at=now - timedelta(days=60, minutes=1))
+        )
+        await db_session.execute(
+            update(PushDevice)
+            .where(PushDevice.id == fresh.id)
+            .values(last_seen_at=now - timedelta(days=59))
+        )
+        await db_session.commit()
+
+        push_tasks.cleanup_stale_push_devices()
+
+        assert await _reload_device(db_session, stale.id) is None
+        assert await _reload_device(db_session, fresh.id) is not None
 
 
 class TestMessage:

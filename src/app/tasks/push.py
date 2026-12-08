@@ -8,8 +8,13 @@
   Одновременно идёт не больше одного разбора (advisory-блокировка): тик с
   медленным FCM не копит параллельные задачи, которые заняли бы все слоты
   воркера и задержали бы остальные Beat-задачи.
+  Если `send_each` упал целиком (OAuth, сеть, учётные данные), проход
+  останавливается, неотправленные уведомления возвращаются в `pending` и уходят
+  следующим проходом (старше 6 ч — `skipped`); ошибка — один `error` за проход.
 - `retry_push_delivery` — повтор для устройств с временной ошибкой FCM,
   планируется с задержкой из `RETRY_COUNTDOWNS`.
+- `cleanup_stale_push_devices` — раз в сутки удаляет устройства, которые не
+  регистрировались 60 дней.
 """
 
 import uuid
@@ -25,7 +30,14 @@ from src.app.core.celery_app import celery_app
 from src.app.core.database import get_sync_session
 from src.app.core.logging import get_logger
 from src.app.services import push as push_service
-from src.app.services.push import ApplyResult, Delivery, RetryTarget
+from src.app.services.push import (
+    ApplyResult,
+    Delivery,
+    DeliveryResult,
+    Outcome,
+    RetryTarget,
+    SendReport,
+)
 
 logger = get_logger(__name__)
 
@@ -67,17 +79,34 @@ def _single_dispatcher() -> Iterator[bool]:
         yield bool(acquired)
 
 
-def _deliver(deliveries: Sequence[Delivery], attempt: int) -> ApplyResult:
+def _deliver(deliveries: Sequence[Delivery], attempt: int) -> tuple[ApplyResult, SendReport]:
     """Отправить, применить ответы FCM и запланировать повтор номер `attempt + 1`.
-    `failure_count` устройств считает только первая отправка (`attempt == 0`)."""
-    results = push_service.send_deliveries(deliveries)
+
+    Сбой `send_each` целиком: в проходе Beat (`attempt == 0`) неотправленные
+    уведомления возвращаются в `pending`; в повторе — планируется следующий повтор
+    этих сообщений. Устройства в обоих случаях не трогаются. Ошибка — один `error`."""
+    report = push_service.send_deliveries(deliveries)
+    results = list(report.results)
+    released = 0
     now = datetime.now(UTC)
     with get_sync_session() as session:
-        applied = push_service.apply_results(
-            session, results, now=now, count_failures=attempt == 0
-        )
+        if attempt == 0:
+            released = push_service.release_claims(
+                session, {d.notification_id for d in report.unsent}
+            )
+        else:
+            results += [DeliveryResult(d, Outcome.batch_failed) for d in report.unsent]
+        applied = push_service.apply_results(session, results, now=now)
     _schedule_retries(applied.retries, attempt + 1, now)
-    return applied
+    if report.error is not None:
+        logger.error(
+            "push_send_batch_failed",
+            attempt=attempt,
+            unsent=len(report.unsent),
+            released=released,
+            **push_service.error_fields(report.error),
+        )
+    return applied, report
 
 
 def _schedule_retries(retries: dict[uuid.UUID, RetryTarget], attempt: int, now: datetime) -> None:
@@ -127,11 +156,10 @@ def _dispatch() -> None:
         totals.errors += claimed.errors
         totals.messages += len(claimed.deliveries)
         if claimed.deliveries:
-            # Уведомления пачки уже помечены `sent` и закоммичены: сбой отправки
-            # или записи ответов теряет только их push и не останавливает разбор
-            # следующих пачек.
+            # Уведомления пачки уже помечены `sent` и закоммичены: сбой записи
+            # ответов теряет только их push и не останавливает разбор следующих.
             try:
-                totals.add_applied(_deliver(claimed.deliveries, attempt=0))
+                applied, report = _deliver(claimed.deliveries, attempt=0)
             except Exception as exc:
                 totals.errors += 1
                 logger.error(
@@ -139,6 +167,12 @@ def _dispatch() -> None:
                     messages=len(claimed.deliveries),
                     **push_service.error_fields(exc),
                 )
+            else:
+                totals.add_applied(applied)
+                if report.error is not None:
+                    # FCM недоступен для всех: следующие пачки упали бы так же.
+                    totals.errors += 1
+                    break
         if claimed.processed < push_service.PUSH_BATCH_SIZE:
             break
     if totals.processed:
@@ -172,7 +206,7 @@ def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: in
         )
     if not deliveries:
         return
-    applied = _deliver(deliveries, attempt)
+    applied, _ = _deliver(deliveries, attempt)
     logger.info(
         "push_retry_done",
         notification_id=notification_id,
@@ -183,3 +217,12 @@ def retry_push_delivery(notification_id: str, device_ids: list[str], attempt: in
         transient=applied.transient,
         failed=applied.failed + applied.auth_errors,
     )
+
+
+@celery_app.task(name="cleanup_stale_push_devices", ignore_result=True)
+def cleanup_stale_push_devices() -> None:
+    """Удалить устройства без регистрации дольше `PUSH_DEVICE_MAX_IDLE` (60 дней).
+    Работает и при выключенном push."""
+    with get_sync_session() as session:
+        removed = push_service.delete_stale_devices(session)
+    logger.info("push_devices_cleaned", removed=removed)

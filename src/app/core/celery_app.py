@@ -98,6 +98,12 @@ celery_app.conf.update(
             # префиксам категорий). STORAGE_RECONCILE_ENABLED=false — no-op.
             "schedule": crontab(hour=4, minute=0, day_of_week="sunday"),
         },
+        "cleanup-stale-push-devices": {
+            "task": "cleanup_stale_push_devices",
+            # web_push: устройства без регистрации 60 дней (клиенты регистрируются
+            # при каждом запуске).
+            "schedule": crontab(hour=3, minute=30),
+        },
         "notify-subscription-status": {
             "task": "notify_subscription_status",
             # Раз в сутки (tariffs, backend.md «Уведомления»).
