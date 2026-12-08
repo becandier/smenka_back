@@ -72,5 +72,13 @@ class OrganizationSettings(Base):
         default=DEFAULT_CHECKLIST_GRACE_MINUTES,
         server_default=str(DEFAULT_CHECKLIST_GRACE_MINUTES),
     )
+    # --- checklist_notifications ---
+    # Уведомлять руководителей, когда смена закрыта с невыполненным обязательным
+    # чек-листом (R3). Строки настроек нет → считаем true, как server_default.
+    checklist_incomplete_notify: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default="true",
+    )
 
     organization: Mapped["Organization"] = relationship(back_populates="settings")
