@@ -10,17 +10,24 @@
    ждал бы таймаута FCM). Сбой подготовки одного уведомления помечает его
    `skipped` и не останавливает пачку.
 2. `send_deliveries` — HTTP к FCM вне транзакции, `send_each` пачками из целых
-   уведомлений. Если `send_each` упал целиком (OAuth, сеть, учётные данные),
-   отправка останавливается, а неотправленные уведомления `release_claims`
-   возвращает в `pending` — их повторит следующий проход в пределах 6 ч.
+   уведомлений. Если FCM недоступен для всей пачки (OAuth-токен не обновился,
+   исключение из `send_each`, соединение с FCM не установлено), отправка
+   останавливается, а уведомления без единого ответа FCM, моложе 30 мин,
+   `release_claims` возвращает в `pending` — их повторит следующий проход.
 3. `apply_results` — короткая транзакция по устройствам: удаление мёртвых токенов,
    `failure_count`/`last_error_at`, `last_success_at`; набор пар для повтора с
    бэкоффом. Временные ошибки устройство не удаляют.
 
 Видны только закоммиченные уведомления (P1): Beat читает их своей транзакцией,
-откаченная транзакция создателя push не даёт. Уведомление переходит из `pending`
-один раз, поэтому push уходит не больше одного раза (P2); сбой воркера между
-захватом и отправкой теряет push, а не дублирует его.
+откаченная транзакция создателя push не даёт. P2 — «не больше одного раза» с
+оговорками. Сбой воркера между захватом и отправкой теряет push, а не дублирует
+его. Обратно в `pending` уведомление возвращает только сбой, при котором запрос к
+FCM гарантированно не ушёл (соединение не установлено, OAuth до отправки), и
+только моложе 30 мин. Дубль возможен в двух случаях, где FCM мог принять
+сообщение: SDK сам повторяет POST после таймаута чтения или обрыва
+(`Retry(read=1)` в firebase-admin), а Celery-повтор после таймаута шлёт его ещё
+раз — не больше `len(RETRY_COUNTDOWNS)` раз. Исключение из `send_each` возможно и
+после ухода части пачки: дубль ограничен теми же 30 мин.
 
 Код синхронный (Celery); все timestamps — UTC.
 """
@@ -40,6 +47,7 @@ from firebase_admin import exceptions as fb_exceptions
 from firebase_admin import messaging
 from sqlalchemy import delete, exists, func, literal, or_, select, update
 from sqlalchemy.orm import Session
+from urllib3 import exceptions as urllib3_exceptions
 
 from src.app.core import firebase
 from src.app.core.logging import get_logger
@@ -82,6 +90,18 @@ RETRY_BUSY_COUNTDOWN = 15
 # попытки к попытке). Без паузы устойчивый сбой гонял бы те же строки каждые 10 с.
 RELEASE_COOLDOWN_MIN = timedelta(minutes=1)
 RELEASE_COOLDOWN_MAX = timedelta(minutes=5)
+# Страховка от дублей: старше — уведомление после сбоя пачки остаётся `sent`
+# (push теряется, лог). Ограничивает число возвратов, если сбой пачки всё же
+# случился после ухода части сообщений.
+RELEASE_MAX_AGE = timedelta(minutes=30)
+# Причины, при которых запрос к FCM гарантированно не ушёл: соединение не
+# установлено. В urllib3 2.x `NameResolutionError` — подкласс
+# `NewConnectionError`, тот — `ConnectTimeoutError`; перечислены для ясности.
+_NOT_SENT_ERRORS = (
+    urllib3_exceptions.NameResolutionError,
+    urllib3_exceptions.NewConnectionError,
+    urllib3_exceptions.ConnectTimeoutError,
+)
 
 # P6: у этих типов push схлопывается по смене, у остальных — по уведомлению.
 _SHIFT_TAG_PREFIXES = ("checklist_", "shift_")
@@ -103,9 +123,13 @@ class Delivery:
 class Outcome(enum.StrEnum):
     success = "success"
     remove = "remove"  # токен мёртв: удалить устройство
-    transient = "transient"  # HTTP-ответ FCM 429/500/503: failure_count += 1, повтор
-    # Сеть до FCM без HTTP-ответа (таймаут, соединение): SDK отдаёт её по каждому
-    # сообщению, но это сбой всей пачки — отправка останавливается (`SendReport`).
+    # HTTP-ответ FCM 429/500/503 или ошибка, после которой FCM мог принять
+    # сообщение (таймаут чтения, обрыв, 200 без JSON): failure_count += 1,
+    # ограниченный Celery-повтор.
+    transient = "transient"
+    # Соединение с FCM не установлено (`_NOT_SENT_ERRORS`): запрос гарантированно
+    # не ушёл. SDK отдаёт это по каждому сообщению, но это сбой всей пачки —
+    # отправка останавливается (`SendReport`), уведомления возвращаются в `pending`.
     network = "network"
     # `send_each` упал целиком при повторе (`retry_push_delivery`): следующий повтор,
     # устройство не трогается. В проходе Beat такие уведомления возвращаются в
@@ -125,8 +149,8 @@ class DeliveryResult:
 @dataclass(slots=True)
 class SendReport:
     """Итог `send_deliveries`. `unsent` — сообщения, которые не ушли из-за сбоя
-    всей пачки (`error`: OAuth, сеть, исключение из `send_each`): сообщения этой
-    пачки без ответа FCM и все следующие пачки."""
+    всей пачки (`error`: OAuth, соединение не установлено, исключение из
+    `send_each`): сообщения этой пачки без ответа FCM и все следующие пачки."""
 
     results: list[DeliveryResult] = field(default_factory=list)
     unsent: list[Delivery] = field(default_factory=list)
@@ -397,24 +421,51 @@ def _is_invalid_token(exc: Any) -> bool:
     return "registration token" in str(exc).lower()
 
 
+def _request_not_sent(exc: BaseException) -> bool:
+    """Причина ошибки SDK — соединение не установлено (`_NOT_SENT_ERRORS`).
+
+    Цепочка: `FirebaseError.cause` (исключение requests) → `args[0]`
+    (`MaxRetryError` urllib3) → `reason` (итог последней попытки). `__context__`
+    не смотрится: там бывают ошибки, уже обработанные по пути. Ограничение: если
+    первая попытка urllib3 отправила запрос, а повтор не смог соединиться, итог —
+    ошибка соединения; такой возврат в `pending` ограничен `RELEASE_MAX_AGE`."""
+    stack: list[object] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, _NOT_SENT_ERRORS):
+            return True
+        stack.extend(
+            (
+                getattr(current, "cause", None),
+                current.__cause__,
+                getattr(current, "reason", None),
+                *current.args,
+            )
+        )
+    return False
+
+
 def classify(exc: BaseException | None) -> Outcome:
     """Исход отправки по исключению из `SendResponse.exception` (`None` — успех).
+
+    Сеть SDK отдаёт по каждому сообщению, без HTTP-ответа: `requests.Timeout` →
+    `DeadlineExceededError`, `ConnectionError` → `UnavailableError` (в том числе
+    таймаут чтения и обрыв после исчерпания `Retry` urllib3), прочее, включая 200
+    с телом не-JSON, → `UnknownError`. `network` (сбой пачки, возврат в `pending`)
+    — только когда соединение не установлено и запрос гарантированно не ушёл.
+    Таймаут чтения, обрыв и 200 без JSON — `transient`: FCM мог принять сообщение,
+    повтор ограничен `RETRY_COUNTDOWNS`.
 
     Порядок проверок важен: `SenderIdMismatchError` — подкласс
     `PermissionDeniedError`, `ThirdPartyAuthError` — `UnauthenticatedError`,
     `QuotaExceededError` — `ResourceExhaustedError`."""
     if exc is None:
         return Outcome.success
-    if (
-        isinstance(
-            exc,
-            fb_exceptions.UnavailableError
-            | fb_exceptions.DeadlineExceededError
-            | fb_exceptions.UnknownError,
-        )
-        and getattr(exc, "http_response", None) is None
-    ):
-        # requests.Timeout / ConnectionError / ошибка без ответа: до FCM не дошли.
+    if getattr(exc, "http_response", None) is None and _request_not_sent(exc):
         return Outcome.network
     if isinstance(exc, messaging.UnregisteredError | messaging.SenderIdMismatchError):
         return Outcome.remove
@@ -461,7 +512,8 @@ def send_deliveries(deliveries: Sequence[Delivery]) -> SendReport:
       токен обновлял бы каждый поток `send_each`, и сбой одного из них уронил бы
       пачку, часть которой уже ушла);
     - исключение из `send_each`;
-    - сетевая ошибка (`Outcome.network`) хотя бы у одного сообщения пачки.
+    - соединение с FCM не установлено (`Outcome.network`) хотя бы у одного
+      сообщения пачки.
     Логирует вызывающий — один раз за проход."""
     report = SendReport()
     chunks = chunk_deliveries(deliveries)
@@ -530,21 +582,32 @@ def release_claims(
     """Вернуть в `pending` уведомления, push которых не ушёл из-за сбоя FCM целиком:
     захват пометил их `sent` до сети. `push_processed_at = now` — отметка сбоя:
     `claim_pending` возьмёт их снова после паузы, а старше 6 ч пометит `skipped`
-    (P3). Не коммитит."""
+    (P3). Уведомления старше `RELEASE_MAX_AGE` остаются `sent` (push теряется,
+    один `warning`): страховка от дублей. Не коммитит."""
     now = now or datetime.now(UTC)
     ids = set(notification_ids)
     if not ids:
         return 0
-    result = session.execute(
-        update(Notification)
-        .where(
-            Notification.id.in_(ids),
-            Notification.push_status == NotificationPushStatus.sent,
-        )
-        .values(push_status=NotificationPushStatus.pending, push_processed_at=now)
-        .execution_options(synchronize_session=False)
+    released = set(
+        session.execute(
+            update(Notification)
+            .where(
+                Notification.id.in_(ids),
+                Notification.push_status == NotificationPushStatus.sent,
+                Notification.created_at >= now - RELEASE_MAX_AGE,
+            )
+            .values(push_status=NotificationPushStatus.pending, push_processed_at=now)
+            .returning(Notification.id)
+            .execution_options(synchronize_session=False)
+        ).scalars()
     )
-    return int(getattr(result, "rowcount", 0) or 0)
+    if kept := ids - released:
+        logger.warning(
+            "push_release_too_old",
+            notifications=len(kept),
+            max_age_minutes=int(RELEASE_MAX_AGE.total_seconds() // 60),
+        )
+    return len(released)
 
 
 def apply_results(

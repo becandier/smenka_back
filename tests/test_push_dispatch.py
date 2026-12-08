@@ -6,7 +6,9 @@ Celery гоняются через отдельное синхронное по�
 только закоммиченное — это и проверяется.
 """
 
+import io
 import json
+import socket
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -22,6 +24,9 @@ from google.auth import exceptions as google_auth_exceptions
 from google.oauth2 import service_account
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from urllib3 import exceptions as urllib3_exceptions
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.response import HTTPResponse
 
 from src.app.core import firebase
 from src.app.core.celery_app import celery_app
@@ -78,13 +83,10 @@ class FakeFcm:
         return sorted(m.token for m in self.messages)
 
 
-@pytest.fixture
-def fcm(monkeypatch: pytest.MonkeyPatch) -> FakeFcm:
-    """Граница SDK: `messaging.send_each` и обновление OAuth-токена google-auth.
-    Токен сбрасывается: приложение Firebase кэшируется на процесс, и токен из
-    прошлого теста иначе остался бы действительным."""
-    fake = FakeFcm()
-    monkeypatch.setattr(messaging, "send_each", fake)
+def _fake_oauth(monkeypatch: pytest.MonkeyPatch, fake: FakeFcm) -> None:
+    """Подмена обновления OAuth-токена google-auth (`fake.refreshes`,
+    `fake.oauth_error`). Токен сбрасывается: приложение Firebase кэшируется на
+    процесс, и токен из прошлого теста иначе остался бы действительным."""
 
     def refresh(credential: Any, request: Any) -> None:
         fake.refreshes += 1
@@ -97,14 +99,48 @@ def fcm(monkeypatch: pytest.MonkeyPatch) -> FakeFcm:
     app = firebase.get_firebase_app()
     if app is not None:
         app.credential.get_credential().token = None
+
+
+@pytest.fixture
+def fcm(monkeypatch: pytest.MonkeyPatch) -> FakeFcm:
+    """Граница SDK: `messaging.send_each` и обновление OAuth-токена google-auth."""
+    fake = FakeFcm()
+    monkeypatch.setattr(messaging, "send_each", fake)
+    _fake_oauth(monkeypatch, fake)
     return fake
 
 
 def _http(status: int) -> requests.Response:
-    """HTTP-ответ FCM: ошибка SDK без него — сетевая (`Outcome.network`)."""
+    """HTTP-ответ FCM к ошибке SDK."""
     response = requests.Response()
     response.status_code = status
     return response
+
+
+_FCM_URL = "https://fcm.googleapis.com/v1/projects/p/messages:send"
+
+
+def _not_sent(kind: str = "refused") -> fb_exceptions.FirebaseError:
+    """Ошибка SDK, когда соединение с FCM не установлено, — как её строят requests и
+    `_utils.handle_requests_error`: `FirebaseError.cause` → requests →
+    `MaxRetryError` → причина urllib3."""
+    match kind:
+        case "refused":
+            reason: BaseException = urllib3_exceptions.NewConnectionError(
+                None,  # type: ignore[arg-type]
+                "Failed to establish a new connection: [Errno 111] Connection refused",
+            )
+            cause: BaseException = requests.exceptions.ConnectionError(
+                urllib3_exceptions.MaxRetryError(None, _FCM_URL, reason)  # type: ignore[arg-type]
+            )
+            return fb_exceptions.UnavailableError("Failed to establish a connection", cause=cause)
+        case "connect_timeout":
+            reason = urllib3_exceptions.ConnectTimeoutError(None, "Connection timed out")
+            cause = requests.exceptions.ConnectTimeout(
+                urllib3_exceptions.MaxRetryError(None, _FCM_URL, reason)  # type: ignore[arg-type]
+            )
+            return fb_exceptions.DeadlineExceededError("Timed out", cause=cause)
+    raise AssertionError(kind)
 
 
 @pytest.fixture
@@ -403,7 +439,7 @@ class TestDispatch:
 
     @pytest.mark.parametrize(
         "failure",
-        ["oauth", "network_unavailable", "network_timeout", "send_each_raised"],
+        ["oauth", "connection_refused", "connect_timeout", "send_each_raised"],
     )
     async def test_failed_fcm_batch_keeps_notifications_pending(
         self,
@@ -413,10 +449,11 @@ class TestDispatch:
         monkeypatch: pytest.MonkeyPatch,
         failure: str,
     ):
-        """FCM недоступен для всей пачки — OAuth-токен не обновился, сеть (SDK отдаёт
-        её ошибкой по каждому сообщению, без HTTP-ответа) или исключение из
-        `send_each`: проход останавливается, уведомления снова `pending` с отметкой
-        времени, устройства не трогаются, Celery-повторов нет, `error` — один."""
+        """FCM недоступен для всей пачки — OAuth-токен не обновился, соединение не
+        установлено (SDK отдаёт это ошибкой по каждому сообщению, без HTTP-ответа) или
+        исключение из `send_each`: проход останавливается, уведомления снова
+        `pending` с отметкой времени, устройства не трогаются, Celery-повторов нет,
+        `error` — один."""
         user = await _user(db_session)
         device = await _device(db_session, user, "token-1", failure_count=2)
         notifications = [
@@ -427,10 +464,10 @@ class TestDispatch:
         match failure:
             case "oauth":
                 fcm.oauth_error = google_auth_exceptions.RefreshError("invalid_grant")
-            case "network_unavailable":
-                fcm.errors["token-1"] = fb_exceptions.UnavailableError("connection refused")
-            case "network_timeout":
-                fcm.errors["token-1"] = fb_exceptions.DeadlineExceededError("timed out")
+            case "connection_refused":
+                fcm.errors["token-1"] = _not_sent("refused")
+            case "connect_timeout":
+                fcm.errors["token-1"] = _not_sent("connect_timeout")
             case _:
                 fcm.raise_error = ValueError("unexpected")
 
@@ -473,7 +510,7 @@ class TestDispatch:
         notification = await _notification(db_session, user)
         log = MagicMock()
         monkeypatch.setattr(push_tasks, "logger", log)
-        fcm.errors["token-1"] = fb_exceptions.UnavailableError("connection refused")
+        fcm.errors["token-1"] = _not_sent()
 
         _dispatch()
         await _backdate_release(db_session, [notification.id], minutes=2)
@@ -543,8 +580,8 @@ class TestDispatch:
         await _device(db_session, second_user, "token-other")
         partial = await _notification(db_session, first_user)
         untouched = await _notification(db_session, second_user)
-        fcm.errors["token-lost"] = fb_exceptions.UnavailableError("connection reset")
-        fcm.errors["token-other"] = fb_exceptions.UnavailableError("connection reset")
+        fcm.errors["token-lost"] = _not_sent()
+        fcm.errors["token-other"] = _not_sent()
 
         _dispatch()
 
@@ -603,38 +640,30 @@ class TestDispatch:
 
         assert fcm.tokens == ["token-kept"]
 
-    async def test_failed_fcm_batch_after_ttl_skipped(
-        self, db_session: AsyncSession, fcm: FakeFcm
+    async def test_failed_batch_keeps_old_notifications_sent(
+        self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
     ):
-        """Уведомление, которое не ушло из-за сбоя FCM, повторяется в пределах 6 ч,
-        а после — `skipped` без отправки."""
+        """Страховка от дублей: после сбоя пачки в `pending` возвращаются только
+        уведомления моложе 30 мин, старшие остаются `sent` (push теряется, лог)."""
         user = await _user(db_session)
         await _device(db_session, user, "token-1")
-        notification = await _notification(
-            db_session, user, created_at=datetime.now(UTC) - timedelta(hours=5, minutes=59)
-        )
+        now = datetime.now(UTC)
+        old = await _notification(db_session, user, created_at=now - timedelta(minutes=31))
+        fresh = await _notification(db_session, user, created_at=now - timedelta(minutes=29))
+        log = MagicMock()
+        monkeypatch.setattr(push_service, "logger", log)
         fcm.raise_error = fb_exceptions.UnknownError("oauth")
+
         _dispatch()
-        assert (await _reload_notification(db_session, notification.id)).push_status == (
+
+        assert (await _reload_notification(db_session, old.id)).push_status == (
+            NotificationPushStatus.sent
+        )
+        assert (await _reload_notification(db_session, fresh.id)).push_status == (
             NotificationPushStatus.pending
         )
-
-        await db_session.execute(
-            update(Notification)
-            .where(Notification.id == notification.id)
-            .values(
-                created_at=datetime.now(UTC) - timedelta(hours=6, minutes=1),
-                push_processed_at=datetime.now(UTC) - timedelta(minutes=6),
-            )
-        )
-        await db_session.commit()
-        fcm.raise_error = None
-        _dispatch()
-
-        assert len(fcm.calls) == 1
-        assert (await _reload_notification(db_session, notification.id)).push_status == (
-            NotificationPushStatus.skipped
-        )
+        assert [c.args[0] for c in log.warning.call_args_list] == ["push_release_too_old"]
+        assert log.warning.call_args.kwargs["notifications"] == 1
 
     async def test_failed_second_chunk_releases_only_unsent(
         self, db_session: AsyncSession, fcm: FakeFcm, monkeypatch: pytest.MonkeyPatch
@@ -752,6 +781,104 @@ class TestDisabled:
         notification = await _notification(db_session, user)
         push_tasks.retry_push_delivery(str(notification.id), [str(device.id)], 1)
         assert fcm.calls == []
+
+
+class FcmTransport:
+    """Подмена транспорта на уровне `HTTPConnectionPool._make_request`: настоящий
+    `messaging.send_each`, requests и `Retry` urllib3 из firebase-admin работают как
+    есть, в сеть ничего не уходит. `requests` — сколько раз urllib3 пытался
+    отправить запрос."""
+
+    def __init__(self, scenario: str) -> None:
+        self.scenario = scenario
+        self.requests = 0
+
+    def __call__(
+        self, pool: HTTPConnectionPool, conn: Any, method: str, url: str, **kw: Any
+    ) -> HTTPResponse:
+        self.requests += 1
+        match self.scenario:
+            case "connection_refused":
+                raise urllib3_exceptions.NewConnectionError(
+                    conn, "Failed to establish a new connection: [Errno 111] Connection refused"
+                )
+            case "dns":
+                raise urllib3_exceptions.NameResolutionError(
+                    pool.host or "", conn, socket.gaierror(-2, "Name or service not known")
+                )
+            case "read_timeout":
+                raise urllib3_exceptions.ReadTimeoutError(pool, url, "Read timed out.")
+            case "ok_not_json":
+                return HTTPResponse(
+                    body=io.BytesIO(b"<html>upstream</html>"),
+                    headers={"Content-Type": "text/html"},
+                    status=200,
+                    preload_content=False,
+                    request_method=method,
+                    request_url=url,
+                )
+        raise AssertionError(self.scenario)
+
+
+@pytest.mark.usefixtures("push_enabled")
+class TestRealSendEach:
+    """Настоящий `send_each` firebase-admin с подменённым транспортом: сбой пачки
+    (возврат в `pending`) — только когда соединение не установлено; таймаут чтения
+    и 200 без JSON — FCM мог принять сообщение, поэтому ограниченный повтор."""
+
+    @pytest.mark.parametrize(
+        ("scenario", "attempts", "released"),
+        [
+            ("connection_refused", 2, True),  # `Retry(connect=1)`: запрос не ушёл
+            ("dns", 2, True),
+            ("read_timeout", 2, False),  # `Retry(read=1)`: POST ушёл дважды
+            ("ok_not_json", 1, False),  # FCM принял, ответ не разобран
+        ],
+    )
+    async def test_transport_failures(
+        self,
+        db_session: AsyncSession,
+        retries: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        scenario: str,
+        attempts: int,
+        released: bool,
+    ):
+        for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        _fake_oauth(monkeypatch, FakeFcm())
+        transport = FcmTransport(scenario)
+
+        def make_request(
+            pool: HTTPConnectionPool, conn: Any, method: str, url: str, **kw: Any
+        ) -> HTTPResponse:
+            return transport(pool, conn, method, url, **kw)
+
+        monkeypatch.setattr(HTTPConnectionPool, "_make_request", make_request)
+        user = await _user(db_session)
+        device = await _device(db_session, user, "token-1")
+        notification = await _notification(db_session, user)
+
+        _dispatch()
+
+        assert transport.requests == attempts
+        saved = await _reload_notification(db_session, notification.id)
+        saved_device = await _reload_device(db_session, device.id)
+        assert saved_device is not None
+        if released:
+            assert saved.push_status == NotificationPushStatus.pending
+            assert saved.push_processed_at is not None
+            assert saved_device.failure_count == 0
+            retries.assert_not_called()
+        else:
+            assert saved.push_status == NotificationPushStatus.sent
+            assert saved_device.failure_count == 1
+            assert saved_device.last_error_at is not None
+            assert retries.call_args.kwargs["args"][:3] == [
+                str(notification.id),
+                [str(device.id)],
+                1,
+            ]
 
 
 @pytest.mark.usefixtures("push_enabled")
@@ -1126,10 +1253,14 @@ class TestClassify:
             (messaging.QuotaExceededError("x", http_response=_http(429)), Outcome.transient),
             (fb_exceptions.UnavailableError("x", http_response=_http(503)), Outcome.transient),
             (fb_exceptions.InternalError("x", http_response=_http(500)), Outcome.transient),
-            # Без HTTP-ответа — сеть (requests.Timeout / ConnectionError): сбой пачки.
-            (fb_exceptions.UnavailableError("x"), Outcome.network),
-            (fb_exceptions.DeadlineExceededError("x"), Outcome.network),
-            (fb_exceptions.UnknownError("x"), Outcome.network),
+            # Соединение не установлено — запрос не ушёл: сбой пачки.
+            (_not_sent("refused"), Outcome.network),
+            (_not_sent("connect_timeout"), Outcome.network),
+            # Без HTTP-ответа, но FCM мог принять (таймаут чтения, обрыв, 200 без
+            # JSON): ограниченный повтор.
+            (fb_exceptions.UnavailableError("x"), Outcome.transient),
+            (fb_exceptions.DeadlineExceededError("x"), Outcome.transient),
+            (fb_exceptions.UnknownError("x"), Outcome.transient),
             (messaging.ThirdPartyAuthError("x"), Outcome.auth_error),
             (fb_exceptions.PermissionDeniedError("x"), Outcome.auth_error),
             (fb_exceptions.InvalidArgumentError("Message is too big"), Outcome.failed),
