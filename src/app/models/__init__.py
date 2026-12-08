@@ -46,7 +46,7 @@ from src.app.models.knowledge import (
     KnowledgeSubjectType,
 )
 from src.app.models.member_rate import OrganizationMemberRate, RateType
-from src.app.models.notification import Notification, NotificationType
+from src.app.models.notification import Notification, NotificationPushStatus, NotificationType
 from src.app.models.oauth import (
     OAuthClientType,
     OAuthIdentity,
@@ -59,6 +59,7 @@ from src.app.models.organization_settings import OrganizationSettings
 from src.app.models.payment import Payment, PaymentKind, PaymentStatus
 from src.app.models.penalty import OrganizationPenaltyTemplate, Penalty
 from src.app.models.plan import Plan
+from src.app.models.push_device import PushApp, PushDevice, PushPlatform
 from src.app.models.shift import Pause, Shift, ShiftFinishReason, ShiftStatus
 from src.app.models.shift_overtime_request import (
     OvertimeRequestStatus,
@@ -112,6 +113,7 @@ __all__ = [
     "KnowledgeSubjectType",
     "MemberRole",
     "Notification",
+    "NotificationPushStatus",
     "NotificationType",
     "OAuthClientType",
     "OAuthIdentity",
@@ -136,6 +138,9 @@ __all__ = [
     "PhotoRequirement",
     "PhotoSource",
     "Plan",
+    "PushApp",
+    "PushDevice",
+    "PushPlatform",
     "RateType",
     "RefreshToken",
     "ScheduleOverrideType",

@@ -23,6 +23,7 @@ dependencies = [
     "aioboto3>=13.0.0",
     "filetype>=1.2.0",
     "openpyxl>=3.1.0",
+    "firebase-admin>=7.8.0",
 ]
 
 [project.optional-dependencies]
@@ -129,6 +130,7 @@ module = [
     "botocore.*",
     "filetype.*",
     "openpyxl.*",
+    "firebase_admin.*",
 ]
 ignore_missing_imports = true
 

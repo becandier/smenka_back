@@ -153,6 +153,15 @@ class Settings(BaseSettings):
     # магазина).
     billing_max_payment_minor: int = 10_000_000
 
+    # web_push — push через Firebase Cloud Messaging (HTTP v1, `firebase-admin`).
+    # `FIREBASE_CREDENTIALS_B64` — base64 от JSON service account проекта Firebase
+    # (секрет, читают api и worker). Пусто или невалидно — push выключен: уведомления
+    # помечаются `push_status='skipped'`, `GET /push/config` отдаёт `enabled: false`.
+    firebase_credentials_b64: str = ""
+    # Публичный ключ «Web Push certificates» из консоли Firebase (не секрет: отдаётся
+    # клиентам через `GET /push/config`). Без него клиенты не подписываются.
+    firebase_web_vapid_key: str = ""
+
     @property
     def email_enabled(self) -> bool:
         """Отправка писем включена, когда выбран провайдер и заданы его креды.
