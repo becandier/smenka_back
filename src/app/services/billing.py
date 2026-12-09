@@ -220,24 +220,34 @@ async def _org_timezone(session: AsyncSession, org_id: uuid.UUID) -> tzinfo:
 
 
 async def _extend_plan_locked_message(
-    session: AsyncSession, org_id: uuid.UUID, sub: Subscription, target_plan: Plan
+    session: AsyncSession,
+    org_id: uuid.UUID,
+    sub: Subscription,
+    target_plan: Plan,
+    now: datetime,
+    max_amount_minor: int,
 ) -> str:
+    """Текст 422 для продления на другой тариф в оплаченный период. На кнопку
+    апгрейда ссылаемся, только если апгрейд на этот тариф доступен; доплата
+    выше лимита (`amount_limit`) — кнопки нет, текст нейтральный."""
     current_plan = await entitlements.get_plan(session, sub.plan_code)
     if target_plan.price_minor > current_plan.price_minor:
-        return (
-            "Перейти на более дорогой тариф можно доплатой — кнопка "
-            f"„Перейти на {target_plan.name}“"
-        )
+        upgrades = await _build_upgrade_options(session, sub, now, max_amount_minor)
+        if any(o.available and o.to_plan_code == target_plan.code for o in upgrades):
+            return (
+                "Перейти на более дорогой тариф можно доплатой — кнопка "
+                f"„Перейти на {target_plan.name}“"
+            )
+        prefix = "Перейти на более дорогой тариф можно после окончания оплаченного периода"
+    else:
+        prefix = "Перейти на более дешёвый тариф можно после окончания оплаченного периода"
     period_end = sub.current_period_end
     if period_end is None:
         # Эффективный `active` без конца периода невозможен (без него —
         # suspended); ветка для сужения типа.
-        return "Перейти на более дешёвый тариф можно после окончания оплаченного периода"
+        return prefix
     local_end = period_end.astimezone(await _org_timezone(session, org_id))
-    return (
-        "Перейти на более дешёвый тариф можно после окончания оплаченного периода "
-        f"(до {local_end.strftime('%d.%m.%Y')})"
-    )
+    return f"{prefix} (до {local_end.strftime('%d.%m.%Y')})"
 
 
 # --- 2. Витрина: что и почём можно оплатить -------------------------------------
@@ -344,7 +354,9 @@ async def create_checkout(
     if kind == PaymentKind.extend.value:
         plan = await entitlements.get_active_plan(session, plan_code)  # 404 PLAN_NOT_FOUND
         if _extend_plan_locked(sub, plan.code, now):
-            message = await _extend_plan_locked_message(session, org_id, sub, plan)
+            message = await _extend_plan_locked_message(
+                session, org_id, sub, plan, now, settings.billing_max_payment_minor
+            )
             raise PaymentError("VALIDATION_ERROR", message, 422)
         period = await _get_active_billing_period(session, months)
         calc = billing_calc.compute_extend_amount(

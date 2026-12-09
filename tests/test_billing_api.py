@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -802,13 +803,14 @@ class TestExtendDuringPaidPeriod:
         monkeypatch: pytest.MonkeyPatch,
     ):
         create_mock = _mock_create_payment(monkeypatch, "provider-pay-paid-period-std")
+        period_end = datetime.now(UTC) + timedelta(days=40)
         owner, org = await _org_with_sub(
             db_session,
             "ext-lock1",
             plan_code="standard",
             status="active",
             current_period_start=datetime.now(UTC) - timedelta(days=10),
-            current_period_end=datetime(2099, 3, 15, 23, 30, tzinfo=UTC),
+            current_period_end=period_end,
         )
         headers = await _login(client, "ext-lock1@example.com")
 
@@ -817,10 +819,12 @@ class TestExtendDuringPaidPeriod:
         cheaper = await self._checkout_extend(client, org, headers, "start")
         assert cheaper.status_code == 422, cheaper.text
         assert _err(cheaper) == "VALIDATION_ERROR"
-        # Europe/Moscow (таймзона организации по умолчанию): 15.03 23:30 UTC = 16.03.
+        # Europe/Moscow — таймзона организации по умолчанию; граница суток
+        # проверяется отдельно в test_cheaper_plan_date_in_org_timezone.
+        local_end = period_end.astimezone(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
         assert cheaper.json()["error"]["message"] == (
             "Перейти на более дешёвый тариф можно после окончания оплаченного периода "
-            "(до 16.03.2099)"
+            f"(до {local_end})"
         )
 
         pricier = await self._checkout_extend(client, org, headers, "premium")
@@ -891,6 +895,52 @@ class TestExtendDuringPaidPeriod:
             assert resp.json()["error"]["message"] == (
                 f"Перейти на более дорогой тариф можно доплатой — кнопка „Перейти на {name}“"
             )
+        create_mock.assert_not_awaited()
+        del owner
+
+    async def test_pricier_plan_over_upgrade_limit_has_neutral_message(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Апгрейд на тариф недоступен (`amount_limit`) — кнопки „Перейти на …“
+        нет, текст 422 на неё не ссылается; доступный апгрейд — ссылается."""
+        monkeypatch.setattr(settings, "billing_max_payment_minor", 1_000_000)
+        create_mock = _mock_create_payment(monkeypatch, "provider-pay-limit-message")
+        period_end = datetime.now(UTC) + timedelta(days=40)
+        owner, org = await _org_with_sub(
+            db_session,
+            "ext-lock-limit",
+            plan_code="start",
+            status="active",
+            current_period_start=datetime.now(UTC) - timedelta(days=10),
+            current_period_end=period_end,
+        )
+        headers = await _login(client, "ext-lock-limit@example.com")
+        options = _data(
+            await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
+        )
+        assert [(u["to_plan_code"], u["available"], u["reason"]) for u in options["upgrades"]] == [
+            ("standard", True, None),
+            ("premium", False, "amount_limit"),
+        ]
+
+        standard = await self._checkout_extend(client, org, headers, "standard")
+        assert standard.status_code == 422, standard.text
+        assert standard.json()["error"]["message"] == (
+            "Перейти на более дорогой тариф можно доплатой — кнопка „Перейти на Стандарт“"
+        )
+
+        premium = await self._checkout_extend(client, org, headers, "premium")
+        assert premium.status_code == 422, premium.text
+        assert _err(premium) == "VALIDATION_ERROR"
+        local_end = period_end.astimezone(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
+        assert premium.json()["error"]["message"] == (
+            "Перейти на более дорогой тариф можно после окончания оплаченного периода "
+            f"(до {local_end})"
+        )
         create_mock.assert_not_awaited()
         del owner
 
