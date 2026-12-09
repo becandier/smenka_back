@@ -405,6 +405,56 @@ async def test_apple_registers_new_user_with_token_email_and_body_name(
     assert user.is_verified is True
 
 
+@pytest.mark.parametrize(("body_name", "expected"), [("   ", "Пользователь"), ("  Ann  ", "Ann")])
+async def test_apple_body_name_is_stripped_and_blank_falls_back(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_apple: Callable[..., AsyncMock],
+    body_name: str,
+    expected: str,
+) -> None:
+    """`name` из тела обрезается; из одних пробелов — как отсутствующее,
+    новому аккаунту достаётся имя по умолчанию."""
+    await _configure_provider(db_session, "apple", "ios")
+    mock_apple(
+        OAuthClaims(sub="apple-sub-blank-name", email="blankname@example.com", email_verified=True)
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/apple",
+        json={"identity_token": "fake-token", "client_type": "ios", "name": body_name},
+    )
+
+    assert response.status_code == 200, response.text
+    user = (
+        await db_session.execute(select(User).where(User.email == "blankname@example.com"))
+    ).scalar_one()
+    assert user.name == expected
+
+
+async def test_apple_body_name_longer_than_255_is_rejected(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_apple: Callable[..., AsyncMock],
+) -> None:
+    await _configure_provider(db_session, "apple", "ios")
+    verify = mock_apple(
+        OAuthClaims(sub="apple-sub-long-name", email="longname@example.com", email_verified=True)
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/apple",
+        json={"identity_token": "fake-token", "client_type": "ios", "name": "Я" * 256},
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+    verify.assert_not_awaited()
+    assert (
+        await db_session.execute(select(User).where(User.email == "longname@example.com"))
+    ).scalar_one_or_none() is None
+
+
 async def test_apple_body_email_cannot_link_to_existing_user_when_token_has_no_email(
     client: AsyncClient,
     db_session: AsyncSession,
