@@ -468,3 +468,39 @@ async def test_apple_missing_email_claims_does_not_raise(
     assert claims.sub == "apple-sub-456"
     assert claims.email is None
     assert claims.email_verified is None
+
+
+# --- email_verified: Apple присылает и bool, и строку ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(True, True), ("true", True), ("yes", None), ("True", None), (1, None), (None, None)],
+)
+async def test_apple_email_verified_normalized(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], raw: Any, expected: bool | None
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    extra = {} if raw is None else {"email_verified": raw}
+    token = _sign_token(_apple_claims(email="user@icloud.com", **extra))
+
+    claims = await oauth_tokens.verify_apple_id_token(
+        token, expected_client_id="com.becandier.smenka"
+    )
+
+    assert claims.email_verified is expected
+
+
+@pytest.mark.parametrize("raw", [False, "false"])
+async def test_apple_email_verified_false_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], raw: Any
+) -> None:
+    """Строка "false" раньше проходила проверку `is False` — теперь это тот же отказ."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_apple_claims(email="user@icloud.com", email_verified=raw))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_apple_id_token(token, expected_client_id="com.becandier.smenka")
+
+    assert exc_info.value.code == "OAUTH_EMAIL_NOT_VERIFIED"
+    assert exc_info.value.status_code == 400

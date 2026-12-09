@@ -148,6 +148,20 @@ async def _decode_id_token(
     return claims
 
 
+def _normalize_email_verified(value: Any) -> bool | None:
+    """`email_verified` → True / False / None.
+
+    Google кладёт bool, Apple — bool или строку `"true"`/`"false"`. Всё остальное
+    (нет claim, другое значение) — None: подтверждение не доказано. Без
+    нормализации строка `"false"` проходила проверку `is False` и открывала
+    автопривязку к существующему аккаунту по email."""
+    if value is True or value == "true":
+        return True
+    if value is False or value == "false":
+        return False
+    return None
+
+
 def _to_claims(payload: dict[str, Any]) -> OAuthClaims:
     sub = payload.get("sub")
     if not sub:
@@ -155,7 +169,7 @@ def _to_claims(payload: dict[str, Any]) -> OAuthClaims:
     return OAuthClaims(
         sub=sub,
         email=payload.get("email"),
-        email_verified=payload.get("email_verified"),
+        email_verified=_normalize_email_verified(payload.get("email_verified")),
         name=payload.get("name"),
     )
 

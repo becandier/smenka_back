@@ -74,6 +74,15 @@ async def _link_or_register_user(
         )
 
     if len(matches) == 1:
+        # Привязка к чужому (уже существующему) аккаунту — только по email, который
+        # провайдер явно подтвердил. Явный False отсекается раньше, в oauth_tokens;
+        # здесь — отсутствующий или нераспознанный email_verified (None).
+        if claims.email_verified is not True:
+            raise AuthError(
+                "OAUTH_EMAIL_NOT_VERIFIED",
+                "Email не подтверждён провайдером — привязка к существующему аккаунту невозможна",
+                400,
+            )
         user = matches[0]
         session.add(
             OAuthIdentity(
