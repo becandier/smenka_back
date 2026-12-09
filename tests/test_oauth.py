@@ -17,10 +17,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
-from src.app.models.user import User
+from src.app.models.user import RefreshToken, User, VerificationCode
 from src.app.services import oauth as oauth_service
 from src.app.services import oauth_tokens
-from src.app.services.auth import AuthError
+from src.app.services.auth import AuthError, _create_refresh_token_db
 from src.app.services.oauth_tokens import OAuthClaims
 from tests.test_oauth_tokens import FAKE_JWKS, _apple_claims, _sign_token
 
@@ -653,3 +653,104 @@ async def test_apple_login_by_linked_sub_without_email_in_token(
 
     assert response.status_code == 200, response.text
     assert len(await _identities(db_session)) == 1
+
+
+# --- oauth_unverified_link: автопривязка к неподтверждённому аккаунту ---
+
+
+async def _login_password(client: AsyncClient, email: str, password: str) -> Response:
+    return await client.post("/api/v1/auth/login", json={"email": email, "password": password})
+
+
+async def test_autolink_to_unverified_account_drops_attacker_password(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    apple_token: Callable[..., str],
+) -> None:
+    """Сценарий захвата: посторонний регистрируется на чужой email со своим
+    паролем и не подтверждает его; владелец почты входит через Apple с
+    подтверждённым email. Привязка создаётся, но пароль постороннего больше не
+    действует — ответ как на неверный пароль."""
+    await _configure_provider(db_session, "apple", "ios", client_id=APPLE_CLIENT_ID)
+    victim_email = "victim@example.com"
+    attacker_password = "Attacker123"
+
+    register = await client.post(
+        "/api/v1/auth/register",
+        json={"email": victim_email, "password": attacker_password, "name": "Attacker"},
+    )
+    assert register.status_code == 201, register.text
+    user_id = uuid.UUID(register.json()["data"]["user_id"])
+    blocked = await _login_password(client, victim_email, attacker_password)
+    assert blocked.json()["error"]["code"] == "NOT_VERIFIED"  # до привязки вход закрыт
+
+    # Настоящий refresh-JWT в БД: без отзыва `/auth/refresh` его бы принял.
+    stale_refresh = await _create_refresh_token_db(db_session, user_id)
+    await db_session.commit()
+
+    token = apple_token(sub="apple-sub-victim", email=victim_email, email_verified=True)
+    oauth_resp = await _apple_login(client, token)
+    assert oauth_resp.status_code == 200, oauth_resp.text
+
+    (identity,) = await _identities(db_session)
+    assert identity.user_id == user_id
+    user = await db_session.get(User, user_id)
+    assert user is not None
+    await db_session.refresh(user)
+    assert user.is_verified is True
+    assert user.password_hash is None
+    codes = await db_session.execute(
+        select(VerificationCode).where(VerificationCode.user_id == user_id)
+    )
+    assert codes.scalars().all() == []
+
+    attacker_login = await _login_password(client, victim_email, attacker_password)
+    wrong_password = await _login_password(client, verified_user.email or "", "Wrong1234")
+    assert attacker_login.status_code == wrong_password.status_code == 401
+    assert attacker_login.json() == wrong_password.json()
+    assert attacker_login.json()["error"]["code"] == "INVALID_CREDENTIALS"
+
+    refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": stale_refresh})
+    assert refresh.status_code == 401, refresh.text
+    assert refresh.json()["error"]["message"] == "Токен отозван или не существует"
+    revoked = await db_session.execute(
+        select(RefreshToken.revoked).where(RefreshToken.token == stale_refresh)
+    )
+    assert revoked.scalar_one() is True
+
+    # Владелец почты продолжает входить через Apple.
+    again = await _apple_login(
+        client, apple_token(sub="apple-sub-victim", email=victim_email, email_verified=True)
+    )
+    assert again.status_code == 200, again.text
+
+
+async def test_autolink_to_verified_account_keeps_password_and_sessions(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    """Подтверждённый кодом аккаунт — пароль его владельца: привязка ничего не гасит."""
+    await _configure_provider(db_session, "google", "web")
+    user_id = verified_user.id
+    password_hash = verified_user.password_hash
+    session_refresh = await _create_refresh_token_db(db_session, user_id)
+    await db_session.commit()
+    mock_google(OAuthClaims(sub="google-sub-keep", email="test@example.com", email_verified=True))
+
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+    assert response.status_code == 200, response.text
+
+    user = await db_session.get(User, user_id)
+    assert user is not None
+    await db_session.refresh(user)
+    assert user.password_hash == password_hash
+    login = await _login_password(client, "test@example.com", "Test1234")
+    assert login.status_code == 200, login.text
+    refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": session_refresh})
+    assert refresh.status_code == 200, refresh.text

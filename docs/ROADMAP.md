@@ -249,6 +249,14 @@
 
 ---
 
+## Безопасность — автопривязка OAuth к неподтверждённому аккаунту (`oauth_unverified_link`) `[~]`
+ТЗ: `../../docs/tasks/oauth_unverified_link/backend.md`  STATUS: `../../docs/tasks/oauth_unverified_link/STATUS.md`
+- [x] `services/oauth.py`: при автопривязке к `is_verified=false` — `password_hash = NULL`, удаление кодов подтверждения email, отзыв refresh-токенов, warning в лог; привязка к подтверждённому — без изменений
+- [x] `NULL` вместо хеш-маркера: колонка уже nullable, `login` отвечает `401 INVALID_CREDENTIALS` как на неверный пароль (путь OAuth-only пользователей), миграции нет
+- [x] Тесты `tests/test_oauth.py`: сценарий целиком (регистрация с паролем → Apple-вход с подписанным токеном → привязка → вход паролем отклонён тем же ответом, что неверный пароль; refresh-JWT до привязки отозван; повторный Apple-вход работает); привязка к подтверждённому не трогает пароль и сессии
+- [ ] Самостоятельного сброса/смены пароля в API нет — проверить «сброс работает» нельзя; расхождение с ТЗ передано аналитику
+- [ ] Ветка от `chore/pyjwt` — перебазировать после мержа pyjwt; мердж в `main` — за оркестратором
+
 ## Chore — python-jose → PyJWT (`pyjwt_migration`) `[~]`
 ТЗ: `../../docs/tasks/pyjwt_migration/backend.md`  STATUS: `../../docs/tasks/pyjwt_migration/STATUS.md`
 - [x] `pyproject.toml`: `python-jose[cryptography]` → `PyJWT[crypto]>=2.15.1`, `jose.*` убран из mypy overrides; из lock ушли `python-jose`, `ecdsa`, `rsa`

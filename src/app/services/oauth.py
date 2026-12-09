@@ -6,13 +6,14 @@
 «Поиск/создание пользователя».
 """
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from src.app.core.logging import get_logger
 from src.app.core.security import create_access_token
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
-from src.app.models.user import User, UserRole
+from src.app.models.user import RefreshToken, User, UserRole, VerificationCode
 from src.app.services.auth import AuthError, _create_refresh_token_db
 from src.app.services.oauth_provider_settings import get_provider_setting, require_provider_setting
 from src.app.services.oauth_tokens import (
@@ -21,7 +22,31 @@ from src.app.services.oauth_tokens import (
     verify_google_id_token,
 )
 
+logger = get_logger(__name__)
+
 _DEFAULT_NAME = "Пользователь"
+
+
+async def _drop_pre_verification_credentials(session: AsyncSession, user: User) -> None:
+    """Автопривязка OAuth к неподтверждённому аккаунту (oauth_unverified_link).
+
+    Владение почтой доказал провайдер, а не тот, кто регистрировал аккаунт:
+    пароль мог задать посторонний, зарегистрировавшись на чужой email. Поэтому
+    всё, что выдано до подтверждения, гасится:
+    - `password_hash = NULL` — вход паролем больше невозможен (тот же ответ
+      `INVALID_CREDENTIALS`, что у OAuth-only пользователя; колонка nullable);
+    - коды подтверждения email удаляются, как после `verify_email`;
+    - refresh-токены отзываются (неподтверждённый вход их не выдаёт, но если
+      они есть — их выдали не владельцу почты).
+    """
+    user.password_hash = None
+    await session.execute(delete(VerificationCode).where(VerificationCode.user_id == user.id))
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked.is_(False))
+        .values(revoked=True)
+    )
+    logger.warning("oauth_link_unverified_user_credentials_dropped", user_id=str(user.id))
 
 
 async def _find_user_by_email_ci(session: AsyncSession, email: str) -> list[User]:
@@ -93,6 +118,7 @@ async def _link_or_register_user(
             )
         )
         if not user.is_verified:
+            await _drop_pre_verification_credentials(session, user)
             user.is_verified = True
         await session.flush()
         return user
