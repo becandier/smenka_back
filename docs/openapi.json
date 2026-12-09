@@ -5450,12 +5450,12 @@
           "count": {
             "type": "integer",
             "title": "Count",
-            "description": "Живых (не удалённых) штрафов с shift_id этой смены"
+            "description": "Живых (не удалённых) штрафов с shift_id этой смены в валюте `currency`"
           },
           "total_minor": {
             "type": "integer",
             "title": "Total Minor",
-            "description": "Сумма amount_minor живых штрафов в валюте `currency`, в копейках (при разных валютах — только по валюте самого раннего штрафа, count — по всем)"
+            "description": "Сумма amount_minor живых штрафов в валюте `currency`, в копейках (при разных валютах count и сумма — только по валюте самого раннего штрафа)"
           },
           "currency": {
             "type": "string",

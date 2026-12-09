@@ -771,7 +771,7 @@ async def get_penalties_summary_for_shifts(
 
     Мультивалютность вне scope (на практике всё в RUB): если у штрафов смены
     разные валюты, `currency` — валюта самого раннего по `occurred_at` штрафа,
-    `total_minor` — сумма только по ней, `count` — все живые штрафы смены.
+    а `count` и `total_minor` считаются только по ней, чтобы пара была согласована.
     """
     if not shift_ids:
         return {}
@@ -798,7 +798,7 @@ async def get_penalties_summary_for_shifts(
     for shift_id, rows in by_shift.items():
         first = min(rows, key=lambda r: (r.first_occurred_at, r.currency))
         summaries[shift_id] = ShiftPenaltiesSummary(
-            count=sum(int(r.count) for r in rows),
+            count=int(first.count),
             total_minor=int(first.total_minor),
             currency=first.currency,
         )

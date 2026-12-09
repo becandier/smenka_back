@@ -187,7 +187,7 @@ class TestPenaltiesSummary:
         )
         assert clean_detail["penalties_summary"] == ZERO
 
-    async def test_mixed_currencies_sum_only_first_currency(
+    async def test_mixed_currencies_count_and_sum_only_first_currency(
         self,
         client: AsyncClient,
         db_session: AsyncSession,
@@ -232,7 +232,7 @@ class TestPenaltiesSummary:
             await client.get(f"/api/v1/organizations/{org.id}/shifts/{shift.id}", headers=headers)
         )
         assert detail["penalties_summary"] == {
-            "count": 3,
+            "count": 2,
             "total_minor": 50_000,
             "currency": "RUB",
         }
