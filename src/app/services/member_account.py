@@ -11,17 +11,17 @@
 
 import uuid
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.logging import get_logger
 from src.app.core.security import generate_password, hash_password
 from src.app.models.organization import MemberRole, OrganizationMember
-from src.app.models.user import RefreshToken, User
+from src.app.models.user import User
 from src.app.services import entitlements, lockout
 from src.app.services.access_profile import AccessProfileError, get_active_profile
-from src.app.services.auth import get_user_by_email
+from src.app.services.auth import get_user_by_email, revoke_all_refresh_tokens
 from src.app.services.common import (
     AccessError,
     ensure_can_manage_member,
@@ -202,11 +202,7 @@ async def reset_password(
     user.password_hash = hash_password(plain_password)
     await session.flush()
 
-    await session.execute(
-        update(RefreshToken)
-        .where(RefreshToken.user_id == user.id, RefreshToken.revoked.is_(False))
-        .values(revoked=True)
-    )
+    await revoke_all_refresh_tokens(session, user.id)
 
     if user.login:
         await lockout.reset(user.login)

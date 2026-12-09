@@ -6,15 +6,15 @@
 «Поиск/создание пользователя».
 """
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from src.app.core.logging import get_logger
 from src.app.core.security import create_access_token
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
-from src.app.models.user import RefreshToken, User, UserRole, VerificationCode
-from src.app.services.auth import AuthError, _create_refresh_token_db
+from src.app.models.user import User, UserRole, VerificationCode
+from src.app.services.auth import AuthError, _create_refresh_token_db, revoke_all_refresh_tokens
 from src.app.services.oauth_provider_settings import get_provider_setting, require_provider_setting
 from src.app.services.oauth_tokens import (
     OAuthClaims,
@@ -41,11 +41,7 @@ async def _drop_pre_verification_credentials(session: AsyncSession, user: User) 
     """
     user.password_hash = None
     await session.execute(delete(VerificationCode).where(VerificationCode.user_id == user.id))
-    await session.execute(
-        update(RefreshToken)
-        .where(RefreshToken.user_id == user.id, RefreshToken.revoked.is_(False))
-        .values(revoked=True)
-    )
+    await revoke_all_refresh_tokens(session, user.id)
 
 
 async def _find_user_by_email_ci(session: AsyncSession, email: str) -> list[User]:

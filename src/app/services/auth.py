@@ -309,6 +309,15 @@ async def get_user_by_id(session: AsyncSession, user_id: str) -> User | None:
     return result.scalar_one_or_none()
 
 
+async def revoke_all_refresh_tokens(session: AsyncSession, user_id: uuid.UUID) -> None:
+    """Отозвать все действующие refresh-токены пользователя (все его сессии)."""
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
+        .values(revoked=True)
+    )
+
+
 async def _create_refresh_token_db(session: AsyncSession, user_id: uuid.UUID) -> str:
     """Create a refresh token JWT and store it in the DB."""
     token_str = create_refresh_token(str(user_id))
