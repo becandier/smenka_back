@@ -23,6 +23,19 @@
 - [ ] `docs/openapi.json` — не обновлялся: штрафов (пути и компоненты фичи `fines`) в спеке нет вовсе, точечно патчить нечего; догнать спеку по штрафам — отдельная задача
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
 
+## Фича — Тариф «Старт», штрафы в «Стандарте», апгрейд на любой дороже (`tariff_start`) `[~]`
+ТЗ: `../../docs/tasks/tariff_start/backend.md`  STATUS: `../../docs/tasks/tariff_start/STATUS.md`
+- [x] Миграция данных `b5d1e7a3c902`: `plans.start` (250000, 5 сотрудников, 1 точка, без фич, sort_order 5), `standard.feature_fines=true`; downgrade падает с объяснением, если на `start` ссылаются подписки/платежи (строка плана под `FOR UPDATE`). upgrade → downgrade -1 → upgrade прогнан на чистой БД PostgreSQL 16; `alembic check` — единственное расхождение старое (`checklist_item_photos.file_id`, индекс против UniqueConstraint, миграция `e5a6b7c90005`), от этой фичи дрейфа нет
+- [x] Тестовый сид `tests/conftest.py::_seed_plans` — те же значения
+- [x] Порядок тарифов — данными (`price_minor`, затем `sort_order`; `entitlements.list_active_plans_by_price`), без пары кодов standard → premium в коде
+- [x] `billing/options.upgrades[]` (по элементу на каждый активный тариф дороже текущего), одиночный `upgrade` — deprecated (до самого дорогого, `already_premium` на самом дорогом)
+- [x] `checkout kind=upgrade` на любой активный тариф дороже текущего, иначе 422; доплата от цены фактического тарифа; применение ставит тариф из платежа, период не сдвигается; апгрейд на тариф дешевле текущего не применяется (succeeded без `applied_at`)
+- [x] Тексты `PLAN_FEATURE_UNAVAILABLE`/`PLAN_LIMIT_REACHED` из данных тарифов (коды и статусы прежние)
+- [x] Тесты: `test_subscriptions_api` (три тарифа), `test_tariffs` (лимиты и штрафы Старта, тексты 402), `test_billing_api` (upgrades, checkout апгрейда, продление Старта), `test_billing_webhook` (применение апгрейда, устаревший апгрейд, продление Старта), `test_billing_calc`
+- [ ] `docs/openapi.json` — биллинга в спеке нет вовсе, точечно патчить нечего
+- [ ] Удалить deprecated `upgrade` после выкатки админки — отдельной задачей
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Push через FCM для всех уведомлений ленты (`web_push`) `[~]`
 ТЗ: `../../docs/tasks/web_push/backend.md`  STATUS: `../../docs/tasks/web_push/STATUS.md`  ADR: `docs/decisions/005-web-push-delivery.md`
 - [x] Таблица `push_devices` (уникальность по `md5(token)`), enum-типы, `notifications.push_status`/`push_processed_at` (строки до фичи — `NULL`, новые — `pending`), частичный индекс pending; миграция `a7b8c9d0e1f2` (аддитивная, `lock_timeout 5s`, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым объектам без расхождений)
