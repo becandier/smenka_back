@@ -247,6 +247,8 @@
 - [x] `core/security.py`, `api/deps.py`, `services/auth.py` — HS256 через PyJWT, `except jwt.InvalidTokenError`; `services/oauth_tokens.py` — `jwt.PyJWK(jwk, algorithm="RS256")`, `except jwt.PyJWTError`
 - [x] Совместимость: токены, выпущенные python-jose 3.5.0, принимаются (эталонные токены в `tests/test_jwt_tokens.py`); ошибки — прежние коды
 - [x] CI `security-scan`: сняты `--ignore-vuln PYSEC-2026-1325` и `PYSEC-2026-4298`
+- [x] Доработки по ревью: в `_decode_id_token` `iss`, обязательные `exp/iat/iss/aud/sub` и допуск 10 с — средствами PyJWT; негативные тесты refresh (alg none, HS512, sub не строка) проверяют именно разбор JWT
+- [x] Безопасность (было до миграции): `email_verified` Apple-строкой нормализуется; автопривязка к существующему пользователю по email — только при `email_verified is True`
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
 
 ---
