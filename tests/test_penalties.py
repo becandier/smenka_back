@@ -717,7 +717,9 @@ async def test_penalty_created_by_name_list_and_detail(
         assert len(_data(resp)["items"]) == min(limit, 2)
         return count
 
-    assert await users_queries(limit=1) == await users_queries(limit=50)
+    one_item = await users_queries(limit=1)
+    assert one_item >= 1  # слушатель действительно видит запросы приложения
+    assert await users_queries(limit=50) == one_item
 
 
 async def test_get_and_soft_delete_penalty(
