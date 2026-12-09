@@ -967,6 +967,52 @@ class TestWebhookExtendApplied:
         assert payment.applied_at is not None
         assert len(await _paid_online_events(db_session, org.id)) == 1
 
+    @pytest.mark.parametrize("plan_code", ["standard", "start"])
+    async def test_canceled_with_future_period_end_extends_from_now(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        plan_code: str,
+    ):
+        """Отменённая подписка с ещё не наступившим `current_period_end`:
+        период от `now`, остаток отменённого периода не дарится."""
+        now = datetime.now(UTC)
+        prefix = f"wh-canceled-{plan_code}"
+        org, sub = await _org_with_sub(
+            db_session,
+            prefix,
+            plan_code="standard",
+            status="canceled",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        headers = await _login(client, f"{prefix}@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            f"provider-{prefix}",
+            {"kind": "extend", "plan_code": plan_code, "months": 1},
+        )
+
+        before = datetime.now(UTC)
+        await _pay(client, org, monkeypatch, extend)
+        after = datetime.now(UTC)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == plan_code
+        assert sub.status == "active"
+        assert sub.current_period_end is not None
+        assert (
+            entitlements.add_months(before, 1)
+            <= sub.current_period_end
+            <= entitlements.add_months(after, 1)
+        )
+        assert (await _payment(db_session, extend)).applied_at is not None
+
 
 class TestWebhookCanceled:
     async def test_payment_canceled_event_marks_payment_canceled(

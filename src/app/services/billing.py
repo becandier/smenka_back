@@ -616,7 +616,14 @@ async def apply_payment(
         # правилом, что ручной extend (`subscription.py::extend_subscription`);
         # `now` — момент применения (обработки вебхука/поллинга), не момент
         # `paid_at` провайдера (тот идёт только в `payments.paid_at`).
-        base = max(now, reference) if reference is not None else now
+        # Отменённая подписка (`canceled`) начинает период с `now`: остаток
+        # отменённого периода не переносится ни на тот же, ни на другой тариф.
+        if reference is None or (
+            entitlements.compute_effective_status(sub, now) == EffectiveStatus.canceled
+        ):
+            base = now
+        else:
+            base = max(now, reference)
         sub.current_period_end = entitlements.add_months(base, months)
         sub.status = "active"
         sub.plan_code = payment.plan_code
