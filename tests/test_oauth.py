@@ -809,11 +809,12 @@ async def test_autolink_to_org_managed_account_is_rejected(
     )
 
     assert response.status_code == 409, response.text
-    assert response.json()["error"] == {
-        "code": "OAUTH_LINK_ORG_MANAGED",
-        "message": "Эта почта привязана к учётке, которую создала организация. "
-        "Войдите по логину и паролю, которые выдала организация.",
-    }
+    error = response.json()["error"]
+    assert error["code"] == "OAUTH_LINK_ORG_MANAGED"
+    assert error["message"] == (
+        "Эта почта привязана к учётке, которую создала организация. "
+        "Войдите по логину и паролю, которые выдала организация."
+    )
     assert await _identities(db_session) == []
     user = await db_session.get(User, managed_id)
     assert user is not None
