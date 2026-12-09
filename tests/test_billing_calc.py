@@ -102,3 +102,9 @@ class TestComputeUpgradeAmount:
         """Скидка за период к доплате не применяется — просто линейная разница × месяцы."""
         amount = billing_calc.compute_upgrade_amount(500_000, 1_000_000, 6)
         assert amount == 500_000 * 6
+
+    def test_from_start_counts_from_actual_current_price(self):
+        """tariff_start: доплата — от цены фактического тарифа (Старт 2 500 ₽),
+        а не от Стандарта: Старт → Стандарт и Старт → Премиум."""
+        assert billing_calc.compute_upgrade_amount(250_000, 500_000, 2) == 500_000
+        assert billing_calc.compute_upgrade_amount(250_000, 1_000_000, 2) == 1_500_000

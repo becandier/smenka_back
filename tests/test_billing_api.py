@@ -166,6 +166,15 @@ def _err(resp: Any) -> str:
     return resp.json()["error"]["code"]
 
 
+def _active_period(days_left: int) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    return {
+        "status": "active",
+        "current_period_start": now - timedelta(days=10),
+        "current_period_end": now + timedelta(days=days_left),
+    }
+
+
 # --- 1. GET /billing/config --------------------------------------------------------
 class TestBillingConfig:
     async def test_disabled_by_default(self, client: AsyncClient, auth_headers: dict[str, str]):
@@ -211,6 +220,13 @@ class TestBillingOptions:
         assert by_key[("premium", 3)]["savings_minor"] == 150_000
         assert by_key[("premium", 6)]["amount_minor"] == 5_400_000
         assert by_key[("premium", 6)]["savings_minor"] == 600_000
+        # tariff_start: Старт 2 500 ₽ — те же правила скидок.
+        assert by_key[("start", 1)]["amount_minor"] == 250_000
+        assert by_key[("start", 3)]["amount_minor"] == 712_500
+        assert by_key[("start", 3)]["savings_minor"] == 37_500
+        assert by_key[("start", 6)]["amount_minor"] == 1_350_000
+        assert by_key[("start", 6)]["savings_minor"] == 150_000
+        assert [i["plan_code"] for i in data["extend"][::3]] == ["start", "standard", "premium"]
         del owner
 
     async def test_upgrade_available_standard_active(
@@ -227,12 +243,64 @@ class TestBillingOptions:
         )
         headers = await _login(client, "opt2@example.com")
         resp = await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
-        upgrade = _data(resp)["upgrade"]
+        data = _data(resp)
+        upgrade = data["upgrade"]
         assert upgrade["available"] is True
         assert upgrade["from_plan_code"] == "standard"
         assert upgrade["to_plan_code"] == "premium"
         assert upgrade["months_remaining"] == 1
         assert upgrade["amount_minor"] == 500_000  # (10000-5000) * 1 мес
+        assert data["upgrades"] == [upgrade]  # со Стандарта — только Премиум
+        del owner
+
+    async def test_upgrades_from_start_list_standard_and_premium(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        """tariff_start: доплата от цены Старта, по возрастанию цены; одиночный
+        `upgrade` (deprecated) — до самого дорогого."""
+        owner, org = await _org_with_sub(
+            db_session, "opt-start1", plan_code="start", **_active_period(days_left=40)
+        )
+        headers = await _login(client, "opt-start1@example.com")
+        resp = await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
+        assert resp.status_code == 200, resp.text
+        data = _data(resp)
+        upgrades = data["upgrades"]
+        assert [u["to_plan_code"] for u in upgrades] == ["standard", "premium"]
+        assert [u["to_plan_name"] for u in upgrades] == ["Стандарт", "Премиум"]
+        assert all(u["available"] is True and u["reason"] is None for u in upgrades)
+        assert all(u["from_plan_code"] == "start" for u in upgrades)
+        assert all(u["months_remaining"] == 2 for u in upgrades)  # ceil(40/30)
+        assert upgrades[0]["amount_minor"] == 500_000  # (5000-2500) * 2
+        assert upgrades[1]["amount_minor"] == 1_500_000  # (10000-2500) * 2
+        assert all(u["current_period_end"] is not None for u in upgrades)
+        assert data["upgrade"] == upgrades[1]
+        del owner
+
+    async def test_upgrades_unavailable_keep_target_plans(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        """Триал на Старте: элементы есть, но `available=false`, `not_applicable`,
+        целевой тариф заполнен."""
+        owner, org = await _org_with_sub(
+            db_session,
+            "opt-start2",
+            plan_code="start",
+            status="trialing",
+            trial_ends_at=datetime.now(UTC) + timedelta(days=5),
+        )
+        headers = await _login(client, "opt-start2@example.com")
+        resp = await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
+        upgrades = _data(resp)["upgrades"]
+        assert [(u["to_plan_code"], u["to_plan_name"]) for u in upgrades] == [
+            ("standard", "Стандарт"),
+            ("premium", "Премиум"),
+        ]
+        for u in upgrades:
+            assert u["available"] is False
+            assert u["reason"] == "not_applicable"
+            assert u["amount_minor"] is None
+            assert u["months_remaining"] is None
         del owner
 
     async def test_upgrade_unavailable_already_premium(
@@ -248,9 +316,10 @@ class TestBillingOptions:
         )
         headers = await _login(client, "opt3@example.com")
         resp = await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
-        upgrade = _data(resp)["upgrade"]
-        assert upgrade["available"] is False
-        assert upgrade["reason"] == "already_premium"
+        data = _data(resp)
+        assert data["upgrade"]["available"] is False
+        assert data["upgrade"]["reason"] == "already_premium"
+        assert data["upgrades"] == []
         del owner
 
     async def test_upgrade_unavailable_trialing(
@@ -284,6 +353,16 @@ class TestBillingOptions:
         extend = _data(resp)["extend"]
         assert extend == [
             {
+                "plan_code": "start",
+                "plan_name": "Старт",
+                "months": 1,
+                "base_amount_minor": 250_000,
+                "discount_percent": 0,
+                "amount_minor": 250_000,
+                "savings_minor": 0,
+                "monthly_minor": 250_000,
+            },
+            {
                 "plan_code": "standard",
                 "plan_name": "Стандарт",
                 "months": 1,
@@ -292,7 +371,7 @@ class TestBillingOptions:
                 "amount_minor": 500_000,
                 "savings_minor": 0,
                 "monthly_minor": 500_000,
-            }
+            },
         ]
         del owner
 
@@ -475,25 +554,141 @@ class TestBillingCheckout:
         assert payment.discount_percent == 0
         del owner
 
-    async def test_upgrade_rejects_non_premium_plan_code(
-        self, client: AsyncClient, db_session: AsyncSession, yookassa_on: None
+    @pytest.mark.parametrize(
+        ("current_plan", "target_plan"),
+        [
+            ("standard", "standard"),  # тот же тариф
+            ("standard", "start"),  # дешевле
+            ("start", "start"),
+            ("premium", "premium"),  # раньше 409 already_premium, теперь 422
+            ("premium", "standard"),
+            ("start", "bogus"),  # нет такого тарифа
+        ],
+    )
+    async def test_upgrade_rejects_not_more_expensive_plan(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        current_plan: str,
+        target_plan: str,
     ):
-        now = datetime.now(UTC)
+        prefix = f"co9-{current_plan}-{target_plan}"
         owner, org = await _org_with_sub(
-            db_session,
-            "co9",
-            plan_code="standard",
-            status="active",
-            current_period_end=now + timedelta(days=10),
+            db_session, prefix, plan_code=current_plan, **_active_period(days_left=10)
         )
-        headers = await _login(client, "co9@example.com")
+        headers = await _login(client, f"{prefix}@example.com")
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout",
+            headers=headers,
+            json={"kind": "upgrade", "plan_code": target_plan},
+        )
+        assert resp.status_code == 422
+        assert _err(resp) == "VALIDATION_ERROR"
+        assert resp.json()["error"]["message"] == "Апгрейд возможен только на более дорогой тариф"
+        del owner
+
+    @pytest.mark.parametrize(
+        ("target_plan", "expected_amount"),
+        [
+            ("standard", 500_000),  # (5000-2500) * 2
+            ("premium", 1_500_000),  # (10000-2500) * 2
+        ],
+    )
+    async def test_upgrade_from_start_to_any_more_expensive_plan(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        target_plan: str,
+        expected_amount: int,
+    ):
+        create_mock = _mock_create_payment(monkeypatch, f"provider-pay-start-{target_plan}")
+        prefix = f"co-start-{target_plan}"
+        owner, org = await _org_with_sub(
+            db_session, prefix, plan_code="start", **_active_period(days_left=40)
+        )
+        headers = await _login(client, f"{prefix}@example.com")
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout",
+            headers=headers,
+            json={"kind": "upgrade", "plan_code": target_plan},
+        )
+        assert resp.status_code == 200, resp.text
+        data = _data(resp)
+        assert data["amount_minor"] == expected_amount
+
+        payment = await db_session.get(Payment, uuid.UUID(data["payment_id"]))
+        assert payment is not None
+        assert payment.kind == "upgrade"
+        assert payment.plan_code == target_plan
+        assert payment.months == 2
+        assert payment.base_amount_minor == expected_amount
+        assert payment.discount_percent == 0
+        provider_payload = create_mock.await_args.args[2]
+        assert provider_payload["metadata"]["plan_code"] == target_plan
+        assert provider_payload["metadata"]["kind"] == "upgrade"
+
+        # Повторный checkout того же апгрейда переиспользует pending-платёж.
+        again = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout",
+            headers=headers,
+            json={"kind": "upgrade", "plan_code": target_plan},
+        )
+        assert again.status_code == 200, again.text
+        assert _data(again)["payment_id"] == data["payment_id"]
+        create_mock.assert_awaited_once()
+        del owner
+
+    async def test_upgrade_amount_matches_options(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Сумма checkout совпадает с витриной `upgrades[]` (один расчёт)."""
+        _mock_create_payment(monkeypatch, "provider-pay-start-match")
+        owner, org = await _org_with_sub(
+            db_session, "co-start-match", plan_code="start", **_active_period(days_left=75)
+        )
+        headers = await _login(client, "co-start-match@example.com")
+        options = await client.get(
+            f"/api/v1/organizations/{org.id}/billing/options", headers=headers
+        )
+        by_target = {u["to_plan_code"]: u for u in _data(options)["upgrades"]}
         resp = await client.post(
             f"/api/v1/organizations/{org.id}/billing/checkout",
             headers=headers,
             json={"kind": "upgrade", "plan_code": "standard"},
         )
-        assert resp.status_code == 422
-        assert _err(resp) == "VALIDATION_ERROR"
+        assert resp.status_code == 200, resp.text
+        assert _data(resp)["amount_minor"] == by_target["standard"]["amount_minor"] == 750_000
+        del owner
+
+    async def test_extend_start_plan(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        _mock_create_payment(monkeypatch, "provider-pay-start-extend")
+        owner, org = await _org_with_sub(
+            db_session, "co-start-ext", plan_code="start", **_active_period(days_left=5)
+        )
+        headers = await _login(client, "co-start-ext@example.com")
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout",
+            headers=headers,
+            json={"kind": "extend", "plan_code": "start", "months": 3},
+        )
+        assert resp.status_code == 200, resp.text
+        assert _data(resp)["amount_minor"] == 712_500  # 2500*3 − 5%
+        payment = await db_session.get(Payment, uuid.UUID(_data(resp)["payment_id"]))
+        assert payment is not None
+        assert (payment.kind, payment.plan_code, payment.months) == ("extend", "start", 3)
         del owner
 
 
