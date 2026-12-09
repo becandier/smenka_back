@@ -241,6 +241,108 @@ class TestPenaltiesSummary:
             "currency": "RUB",
         }
 
+    async def test_deleted_shift_has_summary_with_include_deleted(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+    ):
+        shift = await _shift(db_session, employee, org, hours_ago=5)
+        shift.is_deleted = True
+        shift.deleted_at = datetime.now(UTC)
+        shift.deleted_by_user_id = owner.id
+        await db_session.commit()
+        await _penalty(db_session, org, employee_member, owner, 50_000, shift=shift)
+        headers = await _login(client, "pen-owner@example.com")
+        expected = {"count": 1, "total_minor": 50_000, "currency": "RUB"}
+
+        items = _data(
+            await client.get(
+                f"/api/v1/organizations/{org.id}/shifts",
+                headers=headers,
+                params={"include_deleted": "true"},
+            )
+        )["items"]
+        assert [(item["id"], item["is_deleted"]) for item in items] == [(str(shift.id), True)]
+        assert items[0]["penalties_summary"] == expected
+        detail = _data(
+            await client.get(
+                f"/api/v1/organizations/{org.id}/shifts/{shift.id}",
+                headers=headers,
+                params={"include_deleted": "true"},
+            )
+        )
+        assert detail["penalties_summary"] == expected
+
+    async def test_penalty_of_other_organization_is_not_counted(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+    ):
+        """Штраф другой организации с `shift_id` смены этой: через API так не
+        выписать, поэтому строка вставляется напрямую — проверяется фильтр
+        `Penalty.organization_id` в агрегате."""
+        shift = await _shift(db_session, employee, org, hours_ago=5)
+        await _penalty(db_session, org, employee_member, owner, 50_000, shift=shift)
+        other_owner = await _user(db_session, "pen-other-owner@example.com")
+        other_org = Organization(name="Чужая организация", owner_id=other_owner.id)
+        db_session.add(other_org)
+        await db_session.commit()
+        other_member = await _member(db_session, other_org, employee)
+        await _penalty(db_session, other_org, other_member, other_owner, 900_000, shift=shift)
+        headers = await _login(client, "pen-owner@example.com")
+        expected = {"count": 1, "total_minor": 50_000, "currency": "RUB"}
+
+        items = _data(await client.get(f"/api/v1/organizations/{org.id}/shifts", headers=headers))[
+            "items"
+        ]
+        assert items[0]["penalties_summary"] == expected
+        detail = _data(
+            await client.get(f"/api/v1/organizations/{org.id}/shifts/{shift.id}", headers=headers)
+        )
+        assert detail["penalties_summary"] == expected
+
+    async def test_mixed_currencies_in_list(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+    ):
+        now = datetime.now(UTC)
+        usd_first = await _shift(db_session, employee, org, hours_ago=5)
+        rub_only = await _shift(db_session, employee, org, hours_ago=3)
+        for currency, amount, minutes_ago in (("USD", 1_000, 50), ("RUB", 30_000, 40)):
+            await _penalty(
+                db_session,
+                org,
+                employee_member,
+                owner,
+                amount,
+                shift=usd_first,
+                currency=currency,
+                occurred_at=now - timedelta(minutes=minutes_ago),
+            )
+        await _penalty(db_session, org, employee_member, owner, 20_000, shift=rub_only)
+        await _penalty(db_session, org, employee_member, owner, 25_000, shift=rub_only)
+        headers = await _login(client, "pen-owner@example.com")
+
+        items = _data(await client.get(f"/api/v1/organizations/{org.id}/shifts", headers=headers))[
+            "items"
+        ]
+        by_id = {item["id"]: item["penalties_summary"] for item in items}
+        assert by_id[str(usd_first.id)] == {"count": 1, "total_minor": 1_000, "currency": "USD"}
+        assert by_id[str(rub_only.id)] == {"count": 2, "total_minor": 45_000, "currency": "RUB"}
+
 
 class TestPenaltiesSummaryPermissions:
     async def test_without_penalties_view_summary_is_null(
@@ -267,6 +369,31 @@ class TestPenaltiesSummaryPermissions:
             await client.get(f"/api/v1/organizations/{org.id}/shifts/{shift.id}", headers=headers)
         )
         assert detail["penalties_summary"] is None
+
+    async def test_admin_member_sees_summary(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+    ):
+        shift = await _shift(db_session, employee, org, hours_ago=5)
+        await _penalty(db_session, org, employee_member, owner, 50_000, shift=shift)
+        admin = await _user(db_session, "pen-org-admin@example.com")
+        await _member(db_session, org, admin, role=MemberRole.admin)
+        headers = await _login(client, "pen-org-admin@example.com")
+        expected = {"count": 1, "total_minor": 50_000, "currency": "RUB"}
+
+        items = _data(await client.get(f"/api/v1/organizations/{org.id}/shifts", headers=headers))[
+            "items"
+        ]
+        assert items[0]["penalties_summary"] == expected
+        detail = _data(
+            await client.get(f"/api/v1/organizations/{org.id}/shifts/{shift.id}", headers=headers)
+        )
+        assert detail["penalties_summary"] == expected
 
     async def test_with_penalties_view_summary_is_filled(
         self,
