@@ -7,9 +7,12 @@
 `notification_service.create_notification`; push уходит существующей Beat-задачей.
 `organization_id` — организация штрафа; `title` по действию, `body` —
 «<reason> — <сумма>» (`utils/money.format_money`: «1 500 ₽», копейки через запятую,
-только если есть, не-RUB — кодом валюты); `payload` — `penalty_id`, `action`
+только если есть, не-RUB — кодом валюты; разделитель тысяч и пробел перед валютой —
+неразрывные U+00A0); `payload` — `penalty_id`, `action`
 (`created|updated|deleted|restored`), `amount_minor`, `currency`, `occurred_at`.
-PATCH без фактического изменения `amount_minor`/`currency`/`reason`/`occurred_at`/
+update/delete/restore читают штраф `SELECT ... FOR UPDATE` (+ `populate_existing`):
+параллельный второй DELETE/restore ждёт коммита первого и получает 404/409, а не
+второе уведомление. PATCH без фактического изменения `amount_minor`/`currency`/`reason`/`occurred_at`/
 `shift_id`/`comment` уведомления не создаёт. Миграций нет (`type` — VARCHAR без CHECK),
 API не менялся. Подробности — `docs/tasks/penalty_notifications/backend.md`.
 
@@ -530,7 +533,9 @@ Payload: `organization_id`, `shift_id`, `checklist_instance_ids`, `template_ids`
 `POST /notifications/{id}/read`) отдаёт `organization_id` верхнего уровня — колонка
 была и раньше, поле только добавлено. Админке оно нужно для метки организации и
 переключения при переходе: у `shift_manual_changed`/`payroll_adjustment_changed`/
-`penalty_changed` организации в `payload` нет. Мобилка поле игнорирует.
+`penalty_changed` организации в `payload` нет. Мобилка читает поле у
+`penalty_changed` — открывает «Мои штрафы» нужной организации (сотрудник бывает в
+нескольких); у остальных типов игнорирует.
 
 **Миграция `e1f2a3b4c5d6`** начинается с `SET LOCAL lock_timeout = '5s'`: при занятых
 `checklist_templates`/`checklist_instances`/`organizations`/`organization_settings`
@@ -1209,7 +1214,7 @@ refresh-токену, в том числе уже отозванному: пов
 | Файл | Описание |
 |------|----------|
 | `utils/geo.py` | Haversine расчёт расстояния, проверка радиуса |
-| `utils/money.py` | `format_money(amount_minor, currency)` — сумма для текстов уведомлений: «1 500 ₽», копейки через запятую только если есть, не-RUB — кодом валюты |
+| `utils/money.py` | `format_money(amount_minor, currency)` — сумма для текстов уведомлений: «1 500 ₽», копейки через запятую только если есть, не-RUB — кодом валюты; разделитель тысяч и пробел перед валютой — неразрывные (U+00A0); дробная часть считается двузначной (валюты штрафов — RUB) |
 | `utils/request.py` | `get_client_ip` — IP клиента из `X-Forwarded-For` (за Caddy) либо `request.client.host` (для rate-limit и аудита) |
 
 ---
