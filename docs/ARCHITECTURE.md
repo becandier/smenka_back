@@ -6,8 +6,11 @@
 начислений) во всех ответах: список, деталь, создание, правка, восстановление.
 `_build_penalty_payloads` (`api/v1/penalties.py`) добавляет назначивших в тот же
 batch-запрос к `users`, что и сотрудников, — без N+1 (по образцу
-`_build_adjustment_payloads`). `/my-penalties` не менялся, миграций нет. Подробности —
-`docs/tasks/penalties_list/backend.md`.
+`_build_adjustment_payloads`). `/my-penalties` не менялся, миграций нет. Там же:
+`GET .../adjustments` получил query `type` (`AdjustmentType`: `credit` — `amount_minor > 0`,
+`debit` — `< 0`) — фильтр по знаку на сервере, входит в общие условия списка, поэтому
+`total` и пагинация считают отфильтрованные; другое значение — `422 VALIDATION_ERROR`.
+Подробности — `docs/tasks/penalties_list/backend.md`.
 
 Предыдущее обновление: 2026-12-09 (web_push — push через Firebase Cloud Messaging
 для всех уведомлений ленты). Новая таблица `push_devices` (FCM registration token'ы

@@ -27,6 +27,7 @@ from src.app.models.notification import NotificationType
 from src.app.models.organization import OrganizationMember
 from src.app.models.shift import Shift
 from src.app.models.user import User
+from src.app.schemas.adjustment import AdjustmentType
 from src.app.services import audit as audit_service
 from src.app.services import entitlements
 from src.app.services import notification as notification_service
@@ -323,6 +324,7 @@ async def list_adjustments(
     date_from: datetime | None = None,
     date_to: datetime | None = None,
     include_deleted: bool = False,
+    adjustment_type: AdjustmentType | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[PayrollAdjustment], int]:
@@ -330,7 +332,9 @@ async def list_adjustments(
 
     `category_filter` — UUID категории (в т.ч. удалённой — фильтр по ссылке) или
     спецзначение `none` («Без категории», `category_id IS NULL`); разбирается
-    после проверки прав (битое значение → 422 только для owner/admin)."""
+    после проверки прав (битое значение → 422 только для owner/admin).
+    `adjustment_type` — знак суммы (`credit` > 0, `debit` < 0); входит в общие
+    условия, поэтому `total` и пагинация считают отфильтрованные."""
     org = await org_service.get_organization(session, org_id)
     await ensure_permission(session, org, requester_id, "payroll", "view", allow_super_admin=False)
     category_id, without_category = parse_category_filter(category_filter)
@@ -351,6 +355,10 @@ async def list_adjustments(
         conditions.append(PayrollAdjustment.occurred_at >= ensure_utc(date_from))
     if date_to is not None:
         conditions.append(PayrollAdjustment.occurred_at <= ensure_utc(date_to))
+    if adjustment_type is AdjustmentType.credit:
+        conditions.append(PayrollAdjustment.amount_minor > 0)
+    elif adjustment_type is AdjustmentType.debit:
+        conditions.append(PayrollAdjustment.amount_minor < 0)
 
     count_query = select(func.count()).select_from(PayrollAdjustment).where(*conditions)
     total = (await session.execute(count_query)).scalar_one()

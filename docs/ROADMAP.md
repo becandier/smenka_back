@@ -10,6 +10,7 @@
 ТЗ: `../../docs/tasks/penalties_list/backend.md`  STATUS: `../../docs/tasks/penalties_list/STATUS.md`
 - [x] `PenaltyResponse.created_by_name` (additive, `str`): `User.name` по `created_by_user_id`, фолбэк `"Unknown"`; список, деталь, создание, правка, восстановление. `/my-penalties` не менялся, миграций нет
 - [x] `_build_penalty_payloads` — назначившие в том же batch-запросе к `users`, без N+1 (как `_build_adjustment_payloads`)
+- [x] Дополнение по ревью admin: `GET .../adjustments?type=credit|debit` — фильтр по знаку `amount_minor` на сервере (и `items`, и `total`), невалидное значение — `422 VALIDATION_ERROR`; тест `test_list_adjustments_type_filter_with_pagination`
 - [x] Тесты `tests/test_penalties.py`: имя в создании; два назначивших в одном списке и в детали; правка другим админом не меняет назначившего; число запросов к `users` не растёт со страницей
 - [ ] `docs/openapi.json` — не обновлялся: штрафов (пути и компоненты фичи `fines`) в спеке нет вовсе, точечно патчить нечего; догнать спеку по штрафам — отдельная задача
 - [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
