@@ -1,7 +1,7 @@
 """tariff_start: тариф «Старт» + штрафы в «Стандарте» (только данные)
 
 Revision ID: b5d1e7a3c902
-Revises: a7b8c9d0e1f2
+Revises: d4f7a2c9e315
 Create Date: 2026-12-09 12:00:00.000000+00:00
 
 - `plans`: новая строка `start` — 2 500 ₽/мес (250000 копеек), 5 сотрудников,
@@ -22,7 +22,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b5d1e7a3c902"
-down_revision: str | None = "a7b8c9d0e1f2"
+down_revision: str | None = "d4f7a2c9e315"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
