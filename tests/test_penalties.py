@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
 from src.app.models.member_rate import OrganizationMemberRate, RateType
+from src.app.models.notification import Notification
 from src.app.models.organization import MemberRole, Organization, OrganizationMember
 from src.app.models.penalty import Penalty
 from src.app.models.shift import Shift, ShiftStatus
 from src.app.models.user import User
 
 RATE_EFF_JAN = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+NB = "\u00a0"  # неразрывный пробел в суммах уведомлений (utils/money.format_money)
 
 
 # --- helpers -----------------------------------------------------------------
@@ -909,6 +911,327 @@ async def test_update_penalty_shift_other_member_404(
     )
     assert resp.status_code == 404
     assert _err(resp) == "SHIFT_NOT_FOUND"
+
+
+# --- Уведомления сотруднику (penalty_notifications) --------------------------
+async def _all_notifications(db_session: AsyncSession) -> list[Notification]:
+    """Все уведомления в базе теста (любого типа и получателя), старые первыми."""
+    result = await db_session.execute(select(Notification).order_by(Notification.created_at))
+    return list(result.scalars().all())
+
+
+async def test_create_penalty_notifies_only_employee(
+    client,
+    owner_headers,
+    db_session,
+    org,
+    employee_member,
+    verified_user,
+    admin_member,
+    emp2_member,
+):
+    resp = await _create_penalty(
+        client,
+        owner_headers,
+        org.id,
+        member_id=str(employee_member.id),
+        reason="Опоздание на 25 минут",
+        amount_minor=50000,
+        occurred_at="2026-12-09T08:00:00Z",
+    )
+    assert resp.status_code == 201, resp.text
+
+    # Admin, второй сотрудник и owner той же организации ничего не получают.
+    notifications = await _all_notifications(db_session)
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert notification.user_id == verified_user.id
+    assert notification.organization_id == org.id
+    assert notification.type == "penalty_changed"
+    assert notification.title == "Вам назначен штраф"
+    assert notification.body == f"Опоздание на 25 минут — 500{NB}₽"
+    assert notification.payload == {
+        "penalty_id": _data(resp)["id"],
+        "action": "created",
+        "amount_minor": 50000,
+        "currency": "RUB",
+        "occurred_at": "2026-12-09T08:00:00+00:00",
+    }
+
+
+async def test_create_penalty_from_template_notification_body(
+    client, owner_headers, db_session, org, employee_member
+):
+    template = await _create_template(client, owner_headers, org.id, "Прогул", 150050)
+    resp = await _create_penalty(
+        client,
+        owner_headers,
+        org.id,
+        member_id=str(employee_member.id),
+        template_id=template["id"],
+        occurred_at="2026-12-09T08:00:00Z",
+    )
+    assert resp.status_code == 201, resp.text
+
+    (notification,) = await _all_notifications(db_session)
+    assert notification.body == f"Прогул — 1{NB}500,50{NB}₽"
+    assert notification.payload["amount_minor"] == 150050
+
+
+async def test_update_penalty_notifies_with_new_values(
+    client, owner_headers, db_session, org, employee_member, verified_user
+):
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    resp = await client.patch(
+        f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
+        headers=owner_headers,
+        json={
+            "reason": "Опоздание на 40 минут",
+            "amount_minor": 123456,
+            "currency": "USD",
+            "occurred_at": "2026-12-09T12:30:00+03:00",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    created, updated = await _all_notifications(db_session)
+    assert created.payload["action"] == "created"
+    assert updated.user_id == verified_user.id
+    assert updated.organization_id == org.id
+    assert updated.type == "penalty_changed"
+    assert updated.title == "Ваш штраф изменён"
+    assert updated.body == f"Опоздание на 40 минут — 1{NB}234,56{NB}USD"
+    assert updated.payload == {
+        "penalty_id": p["id"],
+        "action": "updated",
+        "amount_minor": 123456,
+        "currency": "USD",
+        "occurred_at": "2026-12-09T09:30:00+00:00",
+    }
+
+
+_OTHER_SHIFT = "<other-shift>"  # подставляется id второй смены сотрудника
+
+
+@pytest.mark.parametrize(
+    ("field", "new_value"),
+    [
+        ("amount_minor", 75000),
+        ("currency", "USD"),
+        ("reason", "Опоздание на 40 минут"),
+        ("occurred_at", "2026-12-09T09:00:00Z"),
+        ("shift_id", _OTHER_SHIFT),
+        ("shift_id", None),
+        ("comment", "Повторно за неделю"),
+        ("comment", None),
+    ],
+    ids=[
+        "amount_minor",
+        "currency",
+        "reason",
+        "occurred_at",
+        "shift_id",
+        "shift_id_null",
+        "comment",
+        "comment_null",
+    ],
+)
+async def test_update_penalty_notifies_on_each_tracked_field(
+    client, owner_headers, db_session, org, employee_member, verified_user, field, new_value
+):
+    shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 8, 17, 0, tzinfo=UTC),
+    )
+    other_shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 7, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 7, 17, 0, tzinfo=UTC),
+    )
+    # Штраф заполнен целиком: есть смена и комментарий, чтобы было что обнулять.
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            shift_id=str(shift.id),
+            occurred_at="2026-12-09T08:00:00Z",
+            comment="Первое",
+        )
+    )
+    if new_value == _OTHER_SHIFT:
+        new_value = str(other_shift.id)
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    db_session.expire_all()  # сравнение «было/стало» — по данным из БД
+
+    resp = await client.patch(url, headers=owner_headers, json={field: new_value})
+    assert resp.status_code == 200, resp.text
+    if field in ("shift_id", "comment"):
+        assert _data(resp)[field] == new_value
+
+    actions = [n.payload["action"] for n in await _all_notifications(db_session)]
+    assert actions == ["created", "updated"]
+
+
+async def test_update_penalty_without_changes_does_not_notify(
+    client, owner_headers, db_session, org, employee_member, verified_user
+):
+    shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 8, 17, 0, tzinfo=UTC),
+    )
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            shift_id=str(shift.id),
+            occurred_at="2026-12-09T08:00:00Z",
+            comment="Первое",
+        )
+    )
+    same_values = {
+        "reason": "Опоздание",
+        "amount_minor": 50000,
+        "currency": "RUB",
+        "occurred_at": "2026-12-09T08:00:00Z",
+        "shift_id": str(shift.id),
+        "comment": "Первое",
+    }
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    # Сравнение «было/стало» должно идти по данным из БД, а не по объекту, который
+    # остался в identity map общей с приложением тестовой сессии.
+    db_session.expire_all()
+    # Пустой PATCH, тот же набор значений и тот же момент в другом поясе.
+    for body in ({}, same_values, {"occurred_at": "2026-12-09T11:00:00+03:00"}):
+        resp = await client.patch(url, headers=owner_headers, json=body)
+        assert resp.status_code == 200, resp.text
+
+    actions = [n.payload["action"] for n in await _all_notifications(db_session)]
+    assert actions == ["created"]
+
+
+async def test_delete_and_restore_penalty_notify_employee(
+    client,
+    owner_headers,
+    admin_headers,
+    db_session,
+    org,
+    employee_member,
+    admin_member,
+    verified_user,
+):
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    user_id, org_id = verified_user.id, org.id
+    # payload снятия/восстановления — из БД, а не из identity map общей сессии.
+    db_session.expire_all()
+    # Снимает admin, не автор: получатель всё равно сотрудник штрафа.
+    assert (await client.delete(url, headers=admin_headers)).status_code == 200
+    # Неуспешные операции уведомлений не дают.
+    assert (await client.delete(url, headers=owner_headers)).status_code == 404
+    assert (await client.post(f"{url}/restore", headers=owner_headers)).status_code == 200
+    assert (await client.post(f"{url}/restore", headers=owner_headers)).status_code == 409
+
+    notifications = await _all_notifications(db_session)
+    assert [(n.payload["action"], n.title) for n in notifications] == [
+        ("created", "Вам назначен штраф"),
+        ("deleted", "Ваш штраф снят"),
+        ("restored", "Ваш штраф восстановлен"),
+    ]
+    for notification in notifications:
+        assert notification.user_id == user_id
+        assert notification.organization_id == org_id
+        assert notification.type == "penalty_changed"
+        assert notification.body == f"Опоздание — 500{NB}₽"
+        assert notification.payload == {
+            "penalty_id": p["id"],
+            "action": notification.payload["action"],
+            "amount_minor": 50000,
+            "currency": "RUB",
+            "occurred_at": "2026-12-09T08:00:00+00:00",
+        }
+
+
+async def test_mutating_penalty_paths_lock_row(
+    client, owner_headers, db_session, org, employee_member
+):
+    """update/delete/restore читают штраф с FOR UPDATE: параллельный второй DELETE
+    ждёт коммита первого, перечитывает строку и получает 404, а не второе «снят».
+    Чтение (GET) строку не блокирует."""
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    statements: list[str] = []
+
+    def on_execute(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        normalized = " ".join(statement.split()).lower()
+        if normalized.startswith("select") and "from penalties" in normalized:
+            statements.append(normalized)
+
+    requests = {
+        "get": lambda: client.get(url, headers=owner_headers),
+        "update": lambda: client.patch(url, headers=owner_headers, json={"comment": "x"}),
+        "delete": lambda: client.delete(url, headers=owner_headers),
+        "restore": lambda: client.post(f"{url}/restore", headers=owner_headers),
+    }
+    locked: dict[str, bool] = {}
+    sync_engine = db_session.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", on_execute)
+    try:
+        for name, send in requests.items():
+            statements.clear()
+            resp = await send()
+            assert resp.status_code == 200, (name, resp.text)
+            assert statements, name  # слушатель видит запросы приложения
+            locked[name] = any(st.endswith("for update") for st in statements)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", on_execute)
+
+    assert locked == {"get": False, "update": True, "delete": True, "restore": True}
 
 
 # --- my-penalties ------------------------------------------------------------

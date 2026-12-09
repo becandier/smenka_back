@@ -6,6 +6,14 @@
 
 ---
 
+## Фича — Уведомление сотруднику о штрафе (`penalty_notifications`) `[~]`
+ТЗ: `../../docs/tasks/penalty_notifications/backend.md`  STATUS: `../../docs/tasks/penalty_notifications/STATUS.md`
+- [x] `NotificationType.penalty_changed` (миграции нет: `notifications.type` — VARCHAR без CHECK)
+- [x] `services/penalty.py`: уведомление сотруднику штрафа (`member.user_id`, `organization_id` штрафа) из create / update (только при фактическом изменении `amount_minor`/`currency`/`reason`/`occurred_at`/`shift_id`/`comment`) / delete / restore, в той же транзакции; `payload` — `penalty_id`, `action`, `amount_minor`, `currency`, `occurred_at`
+- [x] `utils/money.format_money` — «<reason> — 1 500 ₽» в `body` (готового форматтера для текстов не было)
+- [x] Тесты `tests/test_penalties.py` (created/updated по каждому полю/no-op PATCH/deleted/restored, получатель и изоляция от других пользователей, `body`/`payload`), `tests/test_money.py`
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Страница «Штрафы» в админке: имя назначившего (`penalties_list`) `[~]`
 ТЗ: `../../docs/tasks/penalties_list/backend.md`  STATUS: `../../docs/tasks/penalties_list/STATUS.md`
 - [x] `PenaltyResponse.created_by_name` (additive, `str`): `User.name` по `created_by_user_id`, фолбэк `"Unknown"`; список, деталь, создание, правка, восстановление. `/my-penalties` не менялся, миграций нет

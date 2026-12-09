@@ -27,7 +27,7 @@ src/
 │   ├── models/              # SQLAlchemy ORM-модели
 │   ├── schemas/             # Pydantic-схемы (request/response)
 │   ├── services/            # Бизнес-логика (по одному файлу на домен)
-│   └── utils/               # Утилиты (geo, время)
+│   └── utils/               # Утилиты (geo, money — суммы для текстов, время)
 │   └── main.py
 ├── alembic.ini
 └── migrations/
