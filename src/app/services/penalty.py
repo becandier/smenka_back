@@ -109,16 +109,26 @@ async def _get_penalty(
     penalty_id: uuid.UUID,
     *,
     include_deleted: bool = False,
+    for_update: bool = False,
 ) -> Penalty:
     """Штраф организации; по умолчанию только активный — снятый/чужой →
-    PENALTY_NOT_FOUND. `include_deleted=True` — для restore."""
+    PENALTY_NOT_FOUND. `include_deleted=True` — для restore.
+
+    `for_update=True` — для изменяющих путей (update/delete/restore): строка
+    блокируется до коммита, параллельный запрос ждёт и перечитывает её уже
+    изменённой (второй DELETE → 404, второй restore → 409), поэтому одно действие
+    даёт одно уведомление. `populate_existing` — свежие данные даже для объекта,
+    уже лежащего в identity map сессии."""
     conditions = [
         Penalty.id == penalty_id,
         Penalty.organization_id == org_id,
     ]
     if not include_deleted:
         conditions.append(Penalty.is_deleted.is_(False))
-    result = await session.execute(select(Penalty).where(*conditions))
+    query = select(Penalty).where(*conditions)
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    result = await session.execute(query)
     penalty = result.scalar_one_or_none()
     if penalty is None:
         raise PenaltyError("PENALTY_NOT_FOUND", "Штраф не найден", 404)
@@ -453,7 +463,7 @@ async def update_penalty(
     await entitlements.require_active_subscription(session, org, requester_id)
     await entitlements.require_feature(session, org, entitlements.PlanFeature.fines)
 
-    penalty = await _get_penalty(session, org_id, penalty_id)
+    penalty = await _get_penalty(session, org_id, penalty_id, for_update=True)
     before = {name: getattr(penalty, name) for name in _NOTIFY_ON_CHANGE_FIELDS}
 
     if "shift_id" in fields:
@@ -499,7 +509,7 @@ async def delete_penalty(
     await ensure_permission(session, org, requester_id, "penalties", "manage")
     await entitlements.require_active_subscription(session, org, requester_id)
 
-    penalty = await _get_penalty(session, org_id, penalty_id)
+    penalty = await _get_penalty(session, org_id, penalty_id, for_update=True)
 
     penalty.is_deleted = True
     penalty.deleted_by_user_id = requester_id
@@ -532,7 +542,9 @@ async def restore_penalty(
     await entitlements.require_active_subscription(session, org, requester_id)
     await entitlements.require_feature(session, org, entitlements.PlanFeature.fines)
 
-    penalty = await _get_penalty(session, org_id, penalty_id, include_deleted=True)
+    penalty = await _get_penalty(
+        session, org_id, penalty_id, include_deleted=True, for_update=True
+    )
     if not penalty.is_deleted:
         raise PenaltyError("PENALTY_NOT_DELETED", "Штраф не снят", 409)
 

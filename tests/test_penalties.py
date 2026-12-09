@@ -1186,6 +1186,53 @@ async def test_delete_and_restore_penalty_notify_employee(
         }
 
 
+async def test_mutating_penalty_paths_lock_row(
+    client, owner_headers, db_session, org, employee_member
+):
+    """update/delete/restore читают штраф с FOR UPDATE: параллельный второй DELETE
+    ждёт коммита первого, перечитывает строку и получает 404, а не второе «снят».
+    Чтение (GET) строку не блокирует."""
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    statements: list[str] = []
+
+    def on_execute(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        normalized = " ".join(statement.split()).lower()
+        if normalized.startswith("select") and "from penalties" in normalized:
+            statements.append(normalized)
+
+    requests = {
+        "get": lambda: client.get(url, headers=owner_headers),
+        "update": lambda: client.patch(url, headers=owner_headers, json={"comment": "x"}),
+        "delete": lambda: client.delete(url, headers=owner_headers),
+        "restore": lambda: client.post(f"{url}/restore", headers=owner_headers),
+    }
+    locked: dict[str, bool] = {}
+    sync_engine = db_session.bind.sync_engine
+    event.listen(sync_engine, "before_cursor_execute", on_execute)
+    try:
+        for name, send in requests.items():
+            statements.clear()
+            resp = await send()
+            assert resp.status_code == 200, (name, resp.text)
+            assert statements, name  # слушатель видит запросы приложения
+            locked[name] = any(st.endswith("for update") for st in statements)
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", on_execute)
+
+    assert locked == {"get": False, "update": True, "delete": True, "restore": True}
+
+
 # --- my-penalties ------------------------------------------------------------
 async def test_my_penalties_employee_sees_own(
     client, owner_headers, auth_headers, org, employee_member
