@@ -12,15 +12,19 @@ from collections.abc import Callable
 from unittest.mock import AsyncMock
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
 from src.app.models.user import User
 from src.app.services import oauth as oauth_service
+from src.app.services import oauth_tokens
 from src.app.services.auth import AuthError
 from src.app.services.oauth_tokens import OAuthClaims
+from tests.test_oauth_tokens import FAKE_JWKS, _apple_claims, _sign_token
+
+APPLE_CLIENT_ID = "com.becandier.smenka"  # совпадает с aud в _apple_claims
 
 
 async def _configure_provider(
@@ -522,3 +526,130 @@ async def test_oauth_config_disabled_provider_returns_null(
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["google"] is None
+
+
+# --- email_verified и автопривязка по email ---
+
+
+@pytest.fixture
+def apple_token(monkeypatch: pytest.MonkeyPatch) -> Callable[..., str]:
+    """Настоящая проверка Apple identity_token: подпись тестовым ключом, JWKS
+    подменён, verify_apple_id_token не мокается."""
+    monkeypatch.setattr(oauth_tokens, "_jwks_cache", {})
+    monkeypatch.setattr(oauth_tokens, "_fetch_jwks", AsyncMock(return_value=FAKE_JWKS))
+
+    def _token(**claims: object) -> str:
+        return _sign_token(_apple_claims(**claims))
+
+    return _token
+
+
+async def _apple_login(client: AsyncClient, token: str) -> Response:
+    return await client.post(
+        "/api/v1/auth/oauth/apple",
+        json={"identity_token": token, "client_type": "ios"},
+    )
+
+
+async def _identities(db_session: AsyncSession) -> list[OAuthIdentity]:
+    result = await db_session.execute(select(OAuthIdentity))
+    return list(result.scalars().all())
+
+
+async def test_apple_string_true_links_existing_user(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    apple_token: Callable[..., str],
+) -> None:
+    await _configure_provider(db_session, "apple", "ios", client_id=APPLE_CLIENT_ID)
+    user_id = verified_user.id
+    token = apple_token(sub="apple-sub-link", email="test@example.com", email_verified="true")
+
+    response = await _apple_login(client, token)
+
+    assert response.status_code == 200, response.text
+    (identity,) = await _identities(db_session)
+    assert identity.provider_user_id == "apple-sub-link"
+    assert identity.user_id == user_id
+
+
+async def test_apple_string_false_does_not_link_existing_user(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    apple_token: Callable[..., str],
+) -> None:
+    """Строка "false" раньше проходила как «не False» и включала автопривязку."""
+    await _configure_provider(db_session, "apple", "ios", client_id=APPLE_CLIENT_ID)
+    token = apple_token(sub="apple-sub-attacker", email="test@example.com", email_verified="false")
+
+    response = await _apple_login(client, token)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "OAUTH_EMAIL_NOT_VERIFIED"
+    assert await _identities(db_session) == []
+
+
+async def test_unconfirmed_email_does_not_link_existing_user(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    """email_verified отсутствует/не распознан (None) — привязки к существующему нет."""
+    await _configure_provider(db_session, "google", "web")
+    mock_google(
+        OAuthClaims(sub="google-sub-unknown", email="test@example.com", email_verified=None)
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "OAUTH_EMAIL_NOT_VERIFIED"
+    assert await _identities(db_session) == []
+
+
+async def test_unconfirmed_email_still_registers_new_user(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_apple: Callable[..., AsyncMock],
+) -> None:
+    """Регистрация нового пользователя без email_verified — как до исправления."""
+    await _configure_provider(db_session, "apple", "ios")
+    mock_apple(OAuthClaims(sub="apple-sub-fresh", email="fresh@example.com", email_verified=None))
+
+    response = await client.post(
+        "/api/v1/auth/oauth/apple",
+        json={"identity_token": "fake-token", "client_type": "ios"},
+    )
+
+    assert response.status_code == 200, response.text
+    result = await db_session.execute(select(User).where(User.email == "fresh@example.com"))
+    assert result.scalar_one().is_verified is True
+
+
+async def test_apple_login_by_linked_sub_without_email_in_token(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    apple_token: Callable[..., str],
+) -> None:
+    await _configure_provider(db_session, "apple", "ios", client_id=APPLE_CLIENT_ID)
+    db_session.add(
+        OAuthIdentity(
+            user_id=verified_user.id,
+            provider="apple",
+            provider_user_id="apple-sub-linked",
+            email="test@example.com",
+        )
+    )
+    await db_session.commit()
+
+    response = await _apple_login(client, apple_token(sub="apple-sub-linked"))
+
+    assert response.status_code == 200, response.text
+    assert len(await _identities(db_session)) == 1

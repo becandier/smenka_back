@@ -48,24 +48,4 @@ jobs:
       - name: pip-audit (известные CVE в зависимостях)
         # Падает на любой известной уязвимости. Временный allowlist — флагом
         # --ignore-vuln <GHSA/PYSEC-id> с комментарием и сроком пересмотра.
-        #
-        # PYSEC-2026-1325 (ecdsa, Minerva timing attack на P-256, CVE-2024-23342):
-        # у python-ecdsa нет и не планируется фикса — мейнтейнеры считают
-        # side-channel атаки вне scope проекта (см. security advisory
-        # GHSA-wj6h-64fc-37mp). Пакет тянется транзитивно через
-        # python-jose[cryptography] (JWT), который в проекте используется
-        # только с HS256 (HMAC), путь ECDSA-подписи не задействован. Пересмотреть:
-        # если появится фикс апстрима, либо при миграции JWT-стека с python-jose
-        # на другую библиотеку (например PyJWT), которая не тянет ecdsa.
-        #
-        # PYSEC-2026-4298 (python-jose 3.5.0, CVE-2026-85394, GHSA-3qf3-8w2g-rqmx):
-        # подделка HS256-токена, если jwt.decode не ограничивает алгоритмы. Фикса
-        # нет, 3.5.0 — последняя версия. В проекте не эксплуатируется: каждый
-        # jwt.decode явно задаёт алгоритм — HS256 в api/deps.py и services/auth.py,
-        # RS256 по JWKS в services/oauth_tokens.py. Добавлено 2026-12-08.
-        # Пересмотреть: при фиксе апстрима или при переходе с python-jose на
-        # PyJWT (уберёт и это исключение, и PYSEC-2026-1325); не позже 2027-03-01.
-        run: >-
-          uvx pip-audit --requirement requirements.txt --strict
-          --ignore-vuln PYSEC-2026-1325
-          --ignore-vuln PYSEC-2026-4298
+        run: uvx pip-audit --requirement requirements.txt --strict

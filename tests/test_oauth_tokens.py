@@ -4,6 +4,10 @@
 вручную из тестовой RSA-пары.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -11,10 +15,11 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwk, jwt
+from jwt.algorithms import RSAAlgorithm
 
 from src.app.services import oauth_tokens
 from src.app.services.auth import AuthError
@@ -46,8 +51,10 @@ OTHER_PRIVATE_PEM, OTHER_PUBLIC_PEM = _generate_rsa_pem_pair()
 
 
 def _build_jwks(public_pem: str, kid: str) -> dict[str, Any]:
-    key_dict = jwk.construct(public_pem, algorithm="RS256").to_dict()
-    key_dict["kid"] = kid
+    """JWKS в виде, как у Google/Apple: RSA-ключ с `kid`, `alg`, `use`."""
+    public_key = serialization.load_pem_public_key(public_pem.encode())
+    key_dict = RSAAlgorithm.to_jwk(public_key, as_dict=True)  # type: ignore[arg-type]
+    key_dict.update({"kid": kid, "alg": "RS256", "use": "sig"})
     return {"keys": [key_dict]}
 
 
@@ -172,6 +179,151 @@ async def test_google_wrong_issuer_raises_invalid_token(
         await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
 
     assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    # Тот же текст, что у прежней ручной проверки iss (до переноса в PyJWT).
+    assert exc_info.value.message == "Невалидный издатель токена"
+
+
+async def test_google_accepts_both_issuer_spellings(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    for issuer in ("accounts.google.com", "https://accounts.google.com"):
+        token = _sign_token(_base_claims(iss=issuer))
+        claims = await oauth_tokens.verify_google_id_token(
+            token, expected_client_id="expected-client-id"
+        )
+        assert claims.sub == "provider-user-123"
+
+
+def _without(claims: dict[str, Any], name: str) -> dict[str, Any]:
+    return {key: value for key, value in claims.items() if key != name}
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("aud", "Невалидный id-токен"),
+        ("exp", "Невалидный id-токен"),
+        ("iat", "Невалидный id-токен"),
+        ("iss", "Невалидный издатель токена"),
+        ("sub", "В токене отсутствует sub"),
+    ],
+)
+async def test_google_token_without_required_claim_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], missing: str, message: str
+) -> None:
+    """exp/iat/iss/aud/sub обязательны. Без aud python-jose пропускал проверку
+    аудитории целиком — теперь такой токен отклоняется."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_without(_base_claims(), missing))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == message
+
+
+async def test_google_iat_in_future_beyond_leeway_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_base_claims(iat=datetime.now(UTC) + timedelta(seconds=60)))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+
+
+async def test_google_clock_jitter_within_leeway_accepted(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Допуск 10 с: iat чуть впереди наших часов и только что истёкший exp проходят."""
+    mock_fetch_jwks(FAKE_JWKS)
+    now = datetime.now(UTC)
+    token = _sign_token(
+        _base_claims(iat=now + timedelta(seconds=3), exp=now - timedelta(seconds=3))
+    )
+
+    claims = await oauth_tokens.verify_google_id_token(
+        token, expected_client_id="expected-client-id"
+    )
+
+    assert claims.sub == "provider-user-123"
+
+
+async def test_google_malformed_token_raises_invalid_token(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    fetch = mock_fetch_jwks(FAKE_JWKS)
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(
+            "not-a-jwt", expected_client_id="expected-client-id"
+        )
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+    fetch.assert_not_awaited()
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+async def test_google_hs256_token_signed_with_public_key_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Подмена алгоритма: HS256 с публичным ключом из JWKS как HMAC-секретом."""
+    mock_fetch_jwks(FAKE_JWKS)
+    claims = _base_claims()
+    claims["exp"] = int(claims["exp"].timestamp())
+    claims["iat"] = int(claims["iat"].timestamp())
+    header = {"alg": "HS256", "kid": KID, "typ": "JWT"}
+    signing_input = (
+        f"{_b64url(json.dumps(header).encode())}.{_b64url(json.dumps(claims).encode())}"
+    )
+    signature = hmac.new(PUBLIC_PEM.encode(), signing_input.encode(), hashlib.sha256).digest()
+    token = f"{signing_input}.{_b64url(signature)}"
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+
+
+async def test_google_non_rsa_jwk_raises_invalid_token(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Ключ из JWKS провайдера не строится как RSA — тот же INVALID_OAUTH_TOKEN, не 500."""
+    mock_fetch_jwks({"keys": [{"kty": "oct", "k": _b64url(b"secret"), "kid": KID}]})
+    token = _sign_token(_base_claims())
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+
+
+async def test_google_token_with_at_hash_accepted(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Изменение поведения при переходе на PyJWT: `at_hash` не сверяется.
+
+    python-jose отклонял id_token с `at_hash`, если не передан access_token (а мы
+    его не передаём: клиент присылает только id_token). Подпись, aud, exp и iss
+    проверяются как прежде."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_base_claims(at_hash="HK6E_P6Dh8Y93mRNtsDB1Q"))
+
+    claims = await oauth_tokens.verify_google_id_token(
+        token, expected_client_id="expected-client-id"
+    )
+
+    assert claims.sub == "provider-user-123"
 
 
 async def test_google_jwks_fetch_failure_raises_provider_unavailable(
@@ -316,3 +468,39 @@ async def test_apple_missing_email_claims_does_not_raise(
     assert claims.sub == "apple-sub-456"
     assert claims.email is None
     assert claims.email_verified is None
+
+
+# --- email_verified: Apple присылает и bool, и строку ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(True, True), ("true", True), ("yes", None), ("True", None), (1, None), (None, None)],
+)
+async def test_apple_email_verified_normalized(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], raw: Any, expected: bool | None
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    extra = {} if raw is None else {"email_verified": raw}
+    token = _sign_token(_apple_claims(email="user@icloud.com", **extra))
+
+    claims = await oauth_tokens.verify_apple_id_token(
+        token, expected_client_id="com.becandier.smenka"
+    )
+
+    assert claims.email_verified is expected
+
+
+@pytest.mark.parametrize("raw", [False, "false"])
+async def test_apple_email_verified_false_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], raw: Any
+) -> None:
+    """Строка "false" раньше проходила проверку `is False` — теперь это тот же отказ."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_apple_claims(email="user@icloud.com", email_verified=raw))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_apple_id_token(token, expected_client_id="com.becandier.smenka")
+
+    assert exc_info.value.code == "OAUTH_EMAIL_NOT_VERIFIED"
+    assert exc_info.value.status_code == 400
