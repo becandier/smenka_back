@@ -722,6 +722,11 @@ async def test_autolink_to_unverified_account_drops_attacker_password(
     )
     assert revoked.scalar_one() is True
 
+    # Сессия, выданная владельцу почты при привязке, отзывом не задета.
+    link_refresh = oauth_resp.json()["data"]["refresh_token"]
+    rotated = await client.post("/api/v1/auth/refresh", json={"refresh_token": link_refresh})
+    assert rotated.status_code == 200, rotated.text
+
     # Владелец почты продолжает входить через Apple.
     again = await _apple_login(
         client, apple_token(sub="apple-sub-victim", email=victim_email, email_verified=True)
