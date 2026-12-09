@@ -16,7 +16,9 @@ from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.core.security import hash_password
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
+from src.app.models.organization import Organization
 from src.app.models.user import RefreshToken, User, VerificationCode
 from src.app.services import oauth as oauth_service
 from src.app.services import oauth_tokens
@@ -754,3 +756,96 @@ async def test_autolink_to_verified_account_keeps_password_and_sessions(
     assert login.status_code == 200, login.text
     refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": session_refresh})
     assert refresh.status_code == 200, refresh.text
+
+
+async def test_autolink_to_org_managed_account_is_rejected(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    """Учётку завела организация (is_verified=true без подтверждения владельцем
+    почты): автопривязка запрещена, пароль и данные учётки не меняются."""
+    await _configure_provider(db_session, "google", "web")
+    org = Organization(name="Кофейня", owner_id=verified_user.id)
+    db_session.add(org)
+    await db_session.flush()
+    managed = User(
+        email="managed@example.com",
+        password_hash=hash_password("OrgIssued1"),
+        name="Сотрудник",
+        is_verified=True,
+        created_by_org_id=org.id,
+    )
+    db_session.add(managed)
+    await db_session.commit()
+    managed_id = managed.id
+    password_hash = managed.password_hash
+    mock_google(
+        OAuthClaims(sub="google-sub-managed", email="Managed@Example.com", email_verified=True)
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == {
+        "code": "OAUTH_LINK_ORG_MANAGED",
+        "message": "Эта почта привязана к учётке, которую создала организация. "
+        "Войдите по логину и паролю, которые выдала организация.",
+    }
+    assert await _identities(db_session) == []
+    user = await db_session.get(User, managed_id)
+    assert user is not None
+    await db_session.refresh(user)
+    assert user.password_hash == password_hash
+    login = await _login_password(client, "managed@example.com", "OrgIssued1")
+    assert login.status_code == 200, login.text
+
+
+async def test_org_managed_account_login_by_linked_sub_still_works(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    verified_user: User,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    """Привязка, сделанная раньше, продолжает работать: вход по sub не проверяет
+    происхождение учётки."""
+    await _configure_provider(db_session, "google", "web")
+    org = Organization(name="Кофейня", owner_id=verified_user.id)
+    db_session.add(org)
+    await db_session.flush()
+    managed = User(
+        email="linked-managed@example.com",
+        password_hash=hash_password("OrgIssued1"),
+        name="Сотрудник",
+        is_verified=True,
+        created_by_org_id=org.id,
+    )
+    db_session.add(managed)
+    await db_session.flush()
+    db_session.add(
+        OAuthIdentity(
+            user_id=managed.id,
+            provider="google",
+            provider_user_id="google-sub-linked-managed",
+            email="linked-managed@example.com",
+        )
+    )
+    await db_session.commit()
+    mock_google(
+        OAuthClaims(
+            sub="google-sub-linked-managed",
+            email="linked-managed@example.com",
+            email_verified=True,
+        )
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+
+    assert response.status_code == 200, response.text

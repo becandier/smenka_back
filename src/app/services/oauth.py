@@ -104,6 +104,17 @@ async def _link_or_register_user(
                 400,
             )
         user = matches[0]
+        if user.created_by_org_id is not None:
+            # Учётку завела организация (admin_created_accounts): `is_verified=true`
+            # выставлен без подтверждения почты владельцем, пароль выдала
+            # организация. Автопривязка смешала бы вход организации и владельца
+            # адреса у провайдера. Вход по уже привязанному sub (выше) не затронут.
+            raise AuthError(
+                "OAUTH_LINK_ORG_MANAGED",
+                "Эта почта привязана к учётке, которую создала организация. "
+                "Войдите по логину и паролю, которые выдала организация.",
+                409,
+            )
         session.add(
             OAuthIdentity(
                 user_id=user.id,
