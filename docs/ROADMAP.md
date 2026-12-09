@@ -29,7 +29,7 @@
 - [x] Тестовый сид `tests/conftest.py::_seed_plans` — те же значения
 - [x] Порядок тарифов — данными (`price_minor`, затем `sort_order`; `entitlements.list_active_plans_by_price`), без пары кодов standard → premium в коде
 - [x] `billing/options.upgrades[]` (по элементу на каждый активный тариф дороже текущего), одиночный `upgrade` — deprecated (до самого дорогого, `already_premium` на самом дорогом)
-- [x] `checkout kind=upgrade` на любой активный тариф дороже текущего, иначе 422; доплата от цены фактического тарифа; применение ставит тариф из платежа, период не сдвигается; апгрейд на тариф дешевле текущего не применяется (succeeded без `applied_at`)
+- [x] `checkout kind=upgrade` на любой активный тариф дороже текущего, иначе 422; доплата от цены фактического тарифа; применение ставит тариф из платежа, период не сдвигается; `from_plan_code` в metadata ЮKassa — апгрейд, посчитанный не от текущего тарифа подписки, или на тариф не дороже текущего не применяется (succeeded без `applied_at`, ручной возврат); pending-платёж переиспользуется только при той же сумме (находки `/code-review high`)
 - [x] Тексты `PLAN_FEATURE_UNAVAILABLE`/`PLAN_LIMIT_REACHED` из данных тарифов (коды и статусы прежние)
 - [x] Тесты: `test_subscriptions_api` (три тарифа), `test_tariffs` (лимиты и штрафы Старта, тексты 402), `test_billing_api` (upgrades, checkout апгрейда, продление Старта), `test_billing_webhook` (применение апгрейда, устаревший апгрейд, продление Старта), `test_billing_calc`
 - [ ] `docs/openapi.json` — биллинга в спеке нет вовсе, точечно патчить нечего

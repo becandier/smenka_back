@@ -34,6 +34,9 @@ from src.app.services.shift import ensure_utc
 logger = get_logger(__name__)
 
 _PENDING_REUSE_WINDOW = timedelta(minutes=15)
+# Ключ metadata платежа ЮKassa: тариф, от цены которого посчитана доплата за
+# апгрейд. Применение сверяет его с тарифом подписки (`_upgrade_skip_reason`).
+_FROM_PLAN_METADATA_KEY = "from_plan_code"
 _POLL_RECONCILE_AFTER_SECONDS = 10
 
 # Причины недоступности конкретного апгрейда (элемент `upgrades[]`). Причина
@@ -227,8 +230,12 @@ async def _find_reusable_pending_payment(
     kind: str,
     plan_code: str,
     months: int,
+    amount_minor: int,
     now: datetime,
 ) -> Payment | None:
+    """Сумма — часть ключа: апгрейд на тот же тариф за те же месяцы стоит
+    по-разному с разных исходных тарифов (Старт → Премиум дороже, чем
+    Стандарт → Премиум), и переиспользовать старый счёт нельзя."""
     cutoff = now - _PENDING_REUSE_WINDOW
     result = await session.execute(
         select(Payment)
@@ -238,6 +245,7 @@ async def _find_reusable_pending_payment(
             Payment.kind == kind,
             Payment.plan_code == plan_code,
             Payment.months == months,
+            Payment.amount_minor == amount_minor,
             Payment.created_at >= cutoff,
         )
         .order_by(Payment.created_at.desc())
@@ -276,6 +284,7 @@ async def create_checkout(
         discount_percent = calc.discount_percent
         amount_minor = calc.amount_minor
         target_plan_code = plan.code
+        from_plan_code: str | None = None
     else:
         upgrades = await _build_upgrade_options(session, sub, now)
         option = next((o for o in upgrades if o.to_plan_code == plan_code), None)
@@ -299,6 +308,7 @@ async def create_checkout(
         base_amount_minor = upgrade_amount_minor
         discount_percent = 0
         target_plan_code = upgrade_plan_code
+        from_plan_code = option.from_plan_code
 
     if amount_minor > settings.billing_max_payment_minor:
         raise PaymentError("PAYMENT_AMOUNT_LIMIT", "Сумма платежа превышает допустимый лимит", 422)
@@ -309,6 +319,7 @@ async def create_checkout(
         kind=kind,
         plan_code=target_plan_code,
         months=final_months,
+        amount_minor=amount_minor,
         now=now,
     )
     if reusable is not None:
@@ -345,6 +356,8 @@ async def create_checkout(
         "plan_code": target_plan_code,
         "months": str(final_months),
     }
+    if from_plan_code is not None:
+        metadata[_FROM_PLAN_METADATA_KEY] = from_plan_code
     description = _build_description(kind, target_plan_code, final_months)
 
     try:
@@ -517,18 +530,16 @@ async def apply_payment(
         note = f"{months} мес, -{payment.discount_percent}% (онлайн-оплата)"
     else:
         target_plan = await entitlements.get_plan(session, payment.plan_code)
-        current_plan = await entitlements.get_plan(session, sub.plan_code)
-        if target_plan.price_minor < current_plan.price_minor:
-            # Устаревший апгрейд: пока платёж висел, подписка ушла на тариф
-            # дороже целевого (например, оплачены два апгрейда Старт → Стандарт и
-            # Старт → Премиум, второй пришёл раньше). Применить — значит молча
-            # понизить тариф. Как с удалённой организацией: succeeded, но не
-            # применяем, `applied_at` остаётся NULL; возврат — вручную в ЛК ЮKassa.
+        skip_reason = await _upgrade_skip_reason(session, sub, target_plan, provider_data)
+        if skip_reason is not None:
+            # Как с удалённой организацией: succeeded, но не применяем,
+            # `applied_at` остаётся NULL; возврат — вручную в ЛК ЮKassa.
             payment.status = PaymentStatus.succeeded.value
             payment.paid_at = paid_at
             await session.flush()
             logger.error(
-                "billing_upgrade_target_below_current_plan",
+                "billing_upgrade_not_applied",
+                reason=skip_reason,
                 org_id=str(payment.organization_id),
                 payment_id=str(payment.id),
                 payment_plan_code=payment.plan_code,
@@ -572,6 +583,28 @@ async def apply_payment(
         amount_minor=payment.amount_minor,
     )
     return payment
+
+
+async def _upgrade_skip_reason(
+    session: AsyncSession, sub: Subscription, target_plan: Plan, provider_data: dict[str, Any]
+) -> str | None:
+    """Почему оплаченный апгрейд нельзя применить к подписке (None — можно).
+
+    Доплата посчитана от тарифа подписки на момент checkout. Если пока платёж
+    висел тариф сменился — оплачены два апгрейда (Старт → Стандарт, потом
+    Старт → Премиум), повторная оплата того же апгрейда, ручная смена
+    super_admin, — сумма уже неверна: применение либо берёт переплату молча,
+    либо понижает тариф. Такой платёж требует ручного разбора и возврата.
+    Платежи до tariff_start не несут `from_plan_code` — для них остаётся только
+    проверка, что целевой тариф дороже текущего."""
+    metadata = provider_data.get("metadata") or {}
+    from_plan_code = metadata.get(_FROM_PLAN_METADATA_KEY)
+    if from_plan_code is not None and from_plan_code != sub.plan_code:
+        return "source_plan_changed"
+    current_plan = await entitlements.get_plan(session, sub.plan_code)
+    if target_plan.price_minor <= current_plan.price_minor:
+        return "target_not_more_expensive"
+    return None
 
 
 async def mark_payment_canceled(

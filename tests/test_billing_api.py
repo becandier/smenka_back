@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import get_settings
@@ -629,6 +630,7 @@ class TestBillingCheckout:
         provider_payload = create_mock.await_args.args[2]
         assert provider_payload["metadata"]["plan_code"] == target_plan
         assert provider_payload["metadata"]["kind"] == "upgrade"
+        assert provider_payload["metadata"]["from_plan_code"] == "start"
 
         # Повторный checkout того же апгрейда переиспользует pending-платёж.
         again = await client.post(
@@ -639,6 +641,42 @@ class TestBillingCheckout:
         assert again.status_code == 200, again.text
         assert _data(again)["payment_id"] == data["payment_id"]
         create_mock.assert_awaited_once()
+        del owner
+
+    async def test_pending_upgrade_from_other_plan_is_not_reused(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Счёт Старт → Премиум висит, тариф тем временем стал Стандартом: новый
+        апгрейд на Премиум стоит дешевле, старый счёт не переиспользуется."""
+        create_mock = _mock_create_payment(monkeypatch, "provider-pay-reuse-source")
+        owner, org = await _org_with_sub(
+            db_session, "co-reuse-src", plan_code="start", **_active_period(days_left=40)
+        )
+        headers = await _login(client, "co-reuse-src@example.com")
+        body = {"kind": "upgrade", "plan_code": "premium"}
+        from_start = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout", headers=headers, json=body
+        )
+        assert from_start.status_code == 200, from_start.text
+        assert _data(from_start)["amount_minor"] == 1_500_000  # (10000-2500) * 2
+
+        result = await db_session.execute(
+            select(Subscription).where(Subscription.organization_id == org.id)
+        )
+        result.scalar_one().plan_code = "standard"
+        await db_session.commit()
+
+        from_standard = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout", headers=headers, json=body
+        )
+        assert from_standard.status_code == 200, from_standard.text
+        assert _data(from_standard)["amount_minor"] == 1_000_000  # (10000-5000) * 2
+        assert _data(from_standard)["payment_id"] != _data(from_start)["payment_id"]
+        assert create_mock.await_count == 2
         del owner
 
     async def test_upgrade_amount_matches_options(
