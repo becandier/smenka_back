@@ -1019,12 +1019,34 @@ async def test_update_penalty_notifies_with_new_values(
     }
 
 
+_OTHER_SHIFT = "<other-shift>"  # подставляется id второй смены сотрудника
+
+
 @pytest.mark.parametrize(
-    "field",
-    ["amount_minor", "currency", "reason", "occurred_at", "shift_id", "comment"],
+    ("field", "new_value"),
+    [
+        ("amount_minor", 75000),
+        ("currency", "USD"),
+        ("reason", "Опоздание на 40 минут"),
+        ("occurred_at", "2026-12-09T09:00:00Z"),
+        ("shift_id", _OTHER_SHIFT),
+        ("shift_id", None),
+        ("comment", "Повторно за неделю"),
+        ("comment", None),
+    ],
+    ids=[
+        "amount_minor",
+        "currency",
+        "reason",
+        "occurred_at",
+        "shift_id",
+        "shift_id_null",
+        "comment",
+        "comment_null",
+    ],
 )
 async def test_update_penalty_notifies_on_each_tracked_field(
-    client, owner_headers, db_session, org, employee_member, verified_user, field
+    client, owner_headers, db_session, org, employee_member, verified_user, field, new_value
 ):
     shift = await _make_finished_shift(
         db_session,
@@ -1033,6 +1055,14 @@ async def test_update_penalty_notifies_on_each_tracked_field(
         datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
         datetime(2026, 12, 8, 17, 0, tzinfo=UTC),
     )
+    other_shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 7, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 7, 17, 0, tzinfo=UTC),
+    )
+    # Штраф заполнен целиком: есть смена и комментарий, чтобы было что обнулять.
     p = _data(
         await _create_penalty(
             client,
@@ -1041,23 +1071,20 @@ async def test_update_penalty_notifies_on_each_tracked_field(
             member_id=str(employee_member.id),
             reason="Опоздание",
             amount_minor=50000,
+            shift_id=str(shift.id),
             occurred_at="2026-12-09T08:00:00Z",
+            comment="Первое",
         )
     )
-    new_value = {
-        "amount_minor": 75000,
-        "currency": "USD",
-        "reason": "Опоздание на 40 минут",
-        "occurred_at": "2026-12-09T09:00:00Z",
-        "shift_id": str(shift.id),
-        "comment": "Повторно за неделю",
-    }[field]
-    resp = await client.patch(
-        f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
-        headers=owner_headers,
-        json={field: new_value},
-    )
+    if new_value == _OTHER_SHIFT:
+        new_value = str(other_shift.id)
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    db_session.expire_all()  # сравнение «было/стало» — по данным из БД
+
+    resp = await client.patch(url, headers=owner_headers, json={field: new_value})
     assert resp.status_code == 200, resp.text
+    if field in ("shift_id", "comment"):
+        assert _data(resp)[field] == new_value
 
     actions = [n.payload["action"] for n in await _all_notifications(db_session)]
     assert actions == ["created", "updated"]
@@ -1094,13 +1121,13 @@ async def test_update_penalty_without_changes_does_not_notify(
         "shift_id": str(shift.id),
         "comment": "Первое",
     }
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    # Сравнение «было/стало» должно идти по данным из БД, а не по объекту, который
+    # остался в identity map общей с приложением тестовой сессии.
+    db_session.expire_all()
     # Пустой PATCH, тот же набор значений и тот же момент в другом поясе.
     for body in ({}, same_values, {"occurred_at": "2026-12-09T11:00:00+03:00"}):
-        resp = await client.patch(
-            f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
-            headers=owner_headers,
-            json=body,
-        )
+        resp = await client.patch(url, headers=owner_headers, json=body)
         assert resp.status_code == 200, resp.text
 
     actions = [n.payload["action"] for n in await _all_notifications(db_session)]
@@ -1129,6 +1156,9 @@ async def test_delete_and_restore_penalty_notify_employee(
         )
     )
     url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    user_id, org_id = verified_user.id, org.id
+    # payload снятия/восстановления — из БД, а не из identity map общей сессии.
+    db_session.expire_all()
     # Снимает admin, не автор: получатель всё равно сотрудник штрафа.
     assert (await client.delete(url, headers=admin_headers)).status_code == 200
     # Неуспешные операции уведомлений не дают.
@@ -1143,8 +1173,8 @@ async def test_delete_and_restore_penalty_notify_employee(
         ("restored", "Ваш штраф восстановлен"),
     ]
     for notification in notifications:
-        assert notification.user_id == verified_user.id
-        assert notification.organization_id == org.id
+        assert notification.user_id == user_id
+        assert notification.organization_id == org_id
         assert notification.type == "penalty_changed"
         assert notification.body == "Опоздание — 500 ₽"
         assert notification.payload == {
