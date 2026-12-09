@@ -845,6 +845,8 @@ async def _penalties_summaries(
     у запрашивающего нет права `penalties`/`view` — тогда поле не раскрывает
     штрафы даже суммой. Тарифный гейтинг (`fines`) не применяется: выписанные
     штрафы остаются видны после даунгрейда."""
+    if not shift_ids:
+        return {}
     if not await has_permission(session, org, user_id, "penalties", "view"):
         return None
     return await penalty_service.get_penalties_summary_for_shifts(session, org.id, shift_ids)

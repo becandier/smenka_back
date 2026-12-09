@@ -5455,7 +5455,7 @@
           "total_minor": {
             "type": "integer",
             "title": "Total Minor",
-            "description": "Сумма amount_minor живых штрафов, в копейках"
+            "description": "Сумма amount_minor живых штрафов в валюте `currency`, в копейках (при разных валютах — только по валюте самого раннего штрафа, count — по всем)"
           },
           "currency": {
             "type": "string",

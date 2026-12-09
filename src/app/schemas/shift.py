@@ -43,7 +43,10 @@ class ShiftPenaltiesSummary(BaseModel):
     при праве `penalties`/`view`."""
 
     count: int = Field(description="Живых (не удалённых) штрафов с shift_id этой смены")
-    total_minor: int = Field(description="Сумма amount_minor живых штрафов, в копейках")
+    total_minor: int = Field(
+        description="Сумма amount_minor живых штрафов в валюте `currency`, в копейках "
+        "(при разных валютах — только по валюте самого раннего штрафа, count — по всем)"
+    )
     currency: str = Field(description="Валюта суммы (ISO 4217), на практике RUB")
 
 
