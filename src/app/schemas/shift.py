@@ -38,6 +38,20 @@ class ShiftChecklistsSummary(BaseModel):
     required_incomplete: int = Field(description="Обязательных экземпляров со status != completed")
 
 
+class ShiftPenaltiesSummary(BaseModel):
+    """Штрафы смены (shift_penalties_column). Только для орг-эндпоинтов и только
+    при праве `penalties`/`view`."""
+
+    count: int = Field(
+        description="Живых (не удалённых) штрафов с shift_id этой смены в валюте `currency`"
+    )
+    total_minor: int = Field(
+        description="Сумма amount_minor живых штрафов в валюте `currency`, в копейках "
+        "(при разных валютах count и сумма — только по валюте самого раннего штрафа)"
+    )
+    currency: str = Field(description="Валюта суммы (ISO 4217), на практике RUB")
+
+
 class ShiftEarnings(BaseModel):
     """Заработок по одной смене (shift_history_earnings, ADR-005).
 
@@ -142,6 +156,14 @@ class ShiftResponse(BaseModel):
         "required_incomplete). Заполняется ТОЛЬКО в орг-эндпоинтах "
         "(GET /organizations/{org_id}/shifts и .../shifts/{shift_id}); в "
         "персональных эндпоинтах — всегда null (checklist_reports)",
+    )
+    penalties_summary: ShiftPenaltiesSummary | None = Field(
+        default=None,
+        description="Живые штрафы смены: количество, сумма в копейках и валюта; смена "
+        "без штрафов — нули. Заполняется ТОЛЬКО в орг-эндпоинтах "
+        "(GET /organizations/{org_id}/shifts и .../shifts/{shift_id}) и только при праве "
+        "`penalties`/`view`; без права и в персональных эндпоинтах — null. Тарифом не "
+        "ограничено (shift_penalties_column)",
     )
     work_schedule_id: str | None = Field(
         default=None,

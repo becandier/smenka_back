@@ -6,6 +6,12 @@
 
 ---
 
+## Фича — Штрафы в журнале смен (`shift_penalties_column`) `[~]`
+ТЗ: `../../docs/tasks/shift_penalties_column/backend.md`  STATUS: `../../docs/tasks/shift_penalties_column/STATUS.md`
+- [x] `penalties_summary` `{count, total_minor, currency}` в списке и детали смен организации; `null` без права `penalties`/`view` и в персональном контексте; без тарифного гейтинга
+- [x] Один агрегирующий запрос на страницу (`penalty.get_penalties_summary_for_shifts`), тест на число запросов к `penalties`
+- [ ] Мердж в `main` — за оркестратором
+
 ## Фича — Уведомление сотруднику о штрафе (`penalty_notifications`) `[~]`
 ТЗ: `../../docs/tasks/penalty_notifications/backend.md`  STATUS: `../../docs/tasks/penalty_notifications/STATUS.md`
 - [x] `NotificationType.penalty_changed` (миграции нет: `notifications.type` — VARCHAR без CHECK)

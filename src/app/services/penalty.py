@@ -745,3 +745,61 @@ async def aggregate_penalties_by_shift(
         .group_by(Penalty.shift_id)
     )
     return {shift_id: (int(total), int(count)) for shift_id, total, count in result.all()}
+
+
+# --- Сводка штрафов по сменам (shift_penalties_column) ----------------------------
+@dataclass(frozen=True, slots=True)
+class ShiftPenaltiesSummary:
+    count: int
+    total_minor: int
+    currency: str
+
+
+ZERO_SHIFT_PENALTIES_SUMMARY = ShiftPenaltiesSummary(count=0, total_minor=0, currency="RUB")
+
+
+async def get_penalties_summary_for_shifts(
+    session: AsyncSession,
+    org_id: uuid.UUID,
+    shift_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, ShiftPenaltiesSummary]:
+    """shift_id -> живые штрафы смены: количество и сумма. Один агрегирующий
+    запрос на страницу (без N+1), по образцу `get_checklists_summary_for_shifts`.
+    Смены без штрафов в результат не попадают — вызывающий подставляет
+    `ZERO_SHIFT_PENALTIES_SUMMARY`. Права (`penalties`/`view`) проверяет
+    вызывающий: без них сводка не запрашивается и не отдаётся.
+
+    Мультивалютность вне scope (на практике всё в RUB): если у штрафов смены
+    разные валюты, `currency` — валюта самого раннего по `occurred_at` штрафа,
+    а `count` и `total_minor` считаются только по ней, чтобы пара была согласована.
+    """
+    if not shift_ids:
+        return {}
+    result = await session.execute(
+        select(
+            Penalty.shift_id,
+            Penalty.currency,
+            func.count().label("count"),
+            func.sum(Penalty.amount_minor).label("total_minor"),
+            func.min(Penalty.occurred_at).label("first_occurred_at"),
+        )
+        .where(
+            Penalty.organization_id == org_id,
+            Penalty.shift_id.in_(shift_ids),
+            Penalty.is_deleted.is_(False),
+        )
+        .group_by(Penalty.shift_id, Penalty.currency)
+    )
+    by_shift: dict[uuid.UUID, list[Any]] = {}
+    for row in result.all():
+        if row.shift_id is not None:
+            by_shift.setdefault(row.shift_id, []).append(row)
+    summaries: dict[uuid.UUID, ShiftPenaltiesSummary] = {}
+    for shift_id, rows in by_shift.items():
+        first = min(rows, key=lambda r: (r.first_occurred_at, r.currency))
+        summaries[shift_id] = ShiftPenaltiesSummary(
+            count=int(first.count),
+            total_minor=int(first.total_minor),
+            currency=first.currency,
+        )
+    return summaries

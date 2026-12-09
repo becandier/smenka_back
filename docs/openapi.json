@@ -5445,6 +5445,33 @@
         ],
         "title": "ShiftListResponse"
       },
+      "ShiftPenaltiesSummary": {
+        "properties": {
+          "count": {
+            "type": "integer",
+            "title": "Count",
+            "description": "Живых (не удалённых) штрафов с shift_id этой смены в валюте `currency`"
+          },
+          "total_minor": {
+            "type": "integer",
+            "title": "Total Minor",
+            "description": "Сумма amount_minor живых штрафов в валюте `currency`, в копейках (при разных валютах count и сумма — только по валюте самого раннего штрафа)"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency",
+            "description": "Валюта суммы (ISO 4217), на практике RUB"
+          }
+        },
+        "type": "object",
+        "required": [
+          "count",
+          "total_minor",
+          "currency"
+        ],
+        "title": "ShiftPenaltiesSummary",
+        "description": "Штрафы смены (shift_penalties_column). Только для орг-эндпоинтов и только\nпри праве `penalties`/`view`."
+      },
       "ShiftResponse": {
         "properties": {
           "id": {
@@ -5617,6 +5644,17 @@
               }
             ],
             "description": "Сводка по чек-листам смены (total/completed/required_total/required_incomplete). Заполняется ТОЛЬКО в орг-эндпоинтах (GET /organizations/{org_id}/shifts и .../shifts/{shift_id}); в персональных эндпоинтах — всегда null (checklist_reports)"
+          },
+          "penalties_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShiftPenaltiesSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Живые штрафы смены: количество, сумма в копейках и валюта; смена без штрафов — нули. Заполняется ТОЛЬКО в орг-эндпоинтах (GET /organizations/{org_id}/shifts и .../shifts/{shift_id}) и только при праве `penalties`/`view`; без права и в персональных эндпоинтах — null. Тарифом не ограничено (shift_penalties_column)"
           },
           "work_schedule_id": {
             "anyOf": [

@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -243,6 +244,21 @@ def test_timezone_contract_is_represented_in_openapi() -> None:
         snapshot_schema["components"]["schemas"]["ShiftResponse"]
         == runtime_schema["components"]["schemas"]["ShiftResponse"]
     )
+    # Вложенные компоненты, на которые ссылается ShiftResponse (в т.ч.
+    # ShiftPenaltiesSummary — shift_penalties_column), сверяются так же: при
+    # совпадающей ссылке снапшот мог бы разойтись внутри компонента.
+    referenced = set(
+        re.findall(
+            r"#/components/schemas/(\w+)",
+            json.dumps(runtime_schema["components"]["schemas"]["ShiftResponse"]),
+        )
+    )
+    assert "ShiftPenaltiesSummary" in referenced
+    for component in sorted(referenced):
+        assert (
+            snapshot_schema["components"]["schemas"].get(component)
+            == runtime_schema["components"]["schemas"][component]
+        ), component
 
     timestamp_fields = {
         "ShiftResponse": [
