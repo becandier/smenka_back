@@ -111,6 +111,7 @@ async def _make_subscription(
     status: str = "active",
     current_period_start: datetime | None = None,
     current_period_end: datetime | None = None,
+    trial_ends_at: datetime | None = None,
 ) -> Subscription:
     sub = Subscription(
         organization_id=org_id,
@@ -118,6 +119,7 @@ async def _make_subscription(
         status=status,
         current_period_start=current_period_start,
         current_period_end=current_period_end,
+        trial_ends_at=trial_ends_at,
     )
     db_session.add(sub)
     await db_session.commit()
@@ -868,6 +870,102 @@ class TestWebhookTariffStart:
         assert len(await _paid_online_events(db_session, org.id)) == 1
         assert len(_not_applied(billing_log)) == 1
         del owner
+
+
+async def _org_with_sub(
+    db_session: AsyncSession, email_prefix: str, **sub_fields: Any
+) -> tuple[Organization, Subscription]:
+    owner = await _make_user(db_session, f"{email_prefix}@example.com", "Owner")
+    org = await _make_org(db_session, owner.id, f"{email_prefix}-org")
+    sub = await _make_subscription(db_session, org.id, **sub_fields)
+    return org, sub
+
+
+class TestWebhookExtendApplied:
+    """Главный путь: продление на другой тариф вне оплаченного периода
+    применяется. Ломается, если запрет `_extend_plan_locked` расширить на
+    trialing/past_due."""
+
+    async def test_trial_on_premium_extends_start_from_trial_end(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        trial_ends_at = datetime.now(UTC) + timedelta(days=7)
+        org, sub = await _org_with_sub(
+            db_session,
+            "wh-trial-start",
+            plan_code="premium",
+            status="trialing",
+            trial_ends_at=trial_ends_at,
+        )
+        headers = await _login(client, "wh-trial-start@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-trial-start",
+            {"kind": "extend", "plan_code": "start", "months": 3},
+        )
+
+        await _pay(client, org, monkeypatch, extend)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.status == "active"
+        assert sub.current_period_end == entitlements.add_months(trial_ends_at, 3)
+        payment = await _payment(db_session, extend)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is not None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+
+    async def test_past_due_standard_extends_start_from_now(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        now = datetime.now(UTC)
+        org, sub = await _org_with_sub(
+            db_session,
+            "wh-pastdue-start",
+            plan_code="standard",
+            status="active",
+            current_period_start=now - timedelta(days=33),
+            current_period_end=now - timedelta(days=2),
+        )
+        assert entitlements.compute_effective_status(sub) == entitlements.EffectiveStatus.past_due
+        headers = await _login(client, "wh-pastdue-start@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-pastdue-start",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+
+        before = datetime.now(UTC)
+        await _pay(client, org, monkeypatch, extend)
+        after = datetime.now(UTC)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.status == "active"
+        assert sub.current_period_end is not None
+        assert (
+            entitlements.add_months(before, 1)
+            <= sub.current_period_end
+            <= entitlements.add_months(after, 1)
+        )
+        payment = await _payment(db_session, extend)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is not None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
 
 
 class TestWebhookCanceled:
