@@ -12,7 +12,10 @@ Create Date: 2026-12-09 15:00:00.000000+00:00
 - Неуникальный `ix_users_email_lower` заменяется уникальным частичным
   `uq_users_email_lower (lower(email)) WHERE email IS NOT NULL`. Строится
   обычным CREATE INDEX: таблица пользователей небольшая, блокировку записи
-  на время построения ограничивает `lock_timeout`.
+  на время построения ограничивает `lock_timeout`. Новый индекс создаётся
+  ДО удаления старого: DROP INDEX берёт ACCESS EXCLUSIVE на `users` до конца
+  транзакции, поэтому он идёт последним и не держит чтение на время
+  построения. Downgrade — в зеркальном порядке.
 
 Downgrade возвращает неуникальный `ix_users_email_lower`. Исходный регистр
 email не восстанавливается: он не сохраняется, а нижний регистр со старым
@@ -51,7 +54,6 @@ def upgrade() -> None:
         raise RuntimeError(msg)
 
     op.execute("UPDATE users SET email = lower(email) WHERE email <> lower(email)")
-    op.drop_index("ix_users_email_lower", table_name="users")
     op.create_index(
         "uq_users_email_lower",
         "users",
@@ -59,14 +61,15 @@ def upgrade() -> None:
         unique=True,
         postgresql_where=sa.text("email IS NOT NULL"),
     )
+    op.drop_index("ix_users_email_lower", table_name="users")
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.drop_index("uq_users_email_lower", table_name="users")
     op.create_index(
         "ix_users_email_lower",
         "users",
         [sa.text("lower(email)")],
         unique=False,
     )
+    op.drop_index("uq_users_email_lower", table_name="users")
