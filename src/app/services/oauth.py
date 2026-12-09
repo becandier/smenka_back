@@ -14,7 +14,12 @@ from src.app.core.logging import get_logger
 from src.app.core.security import create_access_token
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
 from src.app.models.user import User, UserRole, VerificationCode
-from src.app.services.auth import AuthError, _create_refresh_token_db, revoke_all_refresh_tokens
+from src.app.services.auth import (
+    AuthError,
+    _create_refresh_token_db,
+    normalize_email,
+    revoke_all_refresh_tokens,
+)
 from src.app.services.oauth_provider_settings import get_provider_setting, require_provider_setting
 from src.app.services.oauth_tokens import (
     OAuthClaims,
@@ -49,7 +54,9 @@ async def _drop_pre_verification_credentials(session: AsyncSession, user: User, 
 
 async def _find_user_by_email_ci(session: AsyncSession, email: str) -> list[User]:
     """Все пользователи с совпадающим (без учёта регистра) email."""
-    result = await session.execute(select(User).where(func.lower(User.email) == email.lower()))
+    result = await session.execute(
+        select(User).where(func.lower(User.email) == normalize_email(email))
+    )
     return list(result.scalars().all())
 
 
@@ -142,7 +149,7 @@ async def _link_or_register_user(
         return user
 
     user = User(
-        email=claims.email,
+        email=normalize_email(claims.email),
         name=fallback_name or _DEFAULT_NAME,
         password_hash=None,
         is_verified=True,

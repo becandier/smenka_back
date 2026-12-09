@@ -15,7 +15,7 @@ import argparse
 import asyncio
 import sys
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.app.core.config import get_settings
@@ -28,7 +28,9 @@ async def promote_to_super_admin(email: str) -> int:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with session_factory() as session:
-            result = await session.execute(select(User).where(User.email == email))
+            result = await session.execute(
+                select(User).where(func.lower(User.email) == email.strip().lower())
+            )
             user = result.scalar_one_or_none()
 
             if user is None:

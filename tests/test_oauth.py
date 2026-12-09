@@ -271,51 +271,63 @@ async def test_google_case_insensitive_email_matching_links_same_user(
     assert identity.user_id == user.id
 
 
-async def test_google_link_ambiguous_when_multiple_case_duplicate_emails(
+async def test_google_links_lowercase_stored_email_from_mixed_case_claim(
     client: AsyncClient,
     db_session: AsyncSession,
     mock_google: Callable[..., AsyncMock],
 ) -> None:
-    """Легаси-кейс из «Технического долга» backend.md: если до чистки
-    case-дублей в БД остались два пользователя с email, различающимся только
-    регистром, автолинк не должен наугад выбрать одного из них — 500
-    `OAUTH_LINK_AMBIGUOUS`.
-    """
-    db_session.add_all(
-        [
-            User(
-                id=uuid.uuid4(),
-                email="Dup@Example.com",
-                password_hash=None,
-                name="Dup One",
-                is_verified=True,
-            ),
-            User(
-                id=uuid.uuid4(),
-                email="dup@example.com",
-                password_hash=None,
-                name="Dup Two",
-                is_verified=True,
-            ),
-        ]
+    """oauth_unverified_link: email хранится в нижнем регистре; провайдер может
+    прислать его в другом — привязка к тому же пользователю, без дублей. Дубли
+    по регистру невозможны (`uq_users_email_lower`), ветка OAUTH_LINK_AMBIGUOUS
+    осталась защитой."""
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"email": "Case.User@Example.com", "password": "Password1", "name": "Case"},
     )
-    await db_session.commit()
+    assert reg.status_code == 201, reg.text
+    user_id = uuid.UUID(reg.json()["data"]["user_id"])
+    verify = await client.post(
+        "/api/v1/auth/verify",
+        json={"email": "case.user@example.com", "code": reg.json()["data"]["verification_code"]},
+    )
+    assert verify.status_code == 200, verify.text
 
     await _configure_provider(db_session, "google", "web")
-    mock_google(OAuthClaims(sub="google-sub-dup", email="DUP@Example.com", email_verified=True))
+    mock_google(
+        OAuthClaims(sub="google-sub-case", email="CASE.USER@example.COM", email_verified=True)
+    )
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+
+    assert response.status_code == 200, response.text
+    (identity,) = await _identities(db_session)
+    assert identity.user_id == user_id
+    login = await _login_password(client, "case.user@example.com", "Password1")
+    assert login.status_code == 200, login.text
+
+
+async def test_oauth_registration_stores_lowercase_email(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    await _configure_provider(db_session, "google", "web")
+    mock_google(
+        OAuthClaims(sub="google-sub-new-case", email="New.Person@Gmail.com", email_verified=True)
+    )
 
     response = await client.post(
         "/api/v1/auth/oauth/google",
         json={"id_token": "fake-token", "client_type": "web"},
     )
 
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "OAUTH_LINK_AMBIGUOUS"
-
-    identity_result = await db_session.execute(
-        select(OAuthIdentity).where(OAuthIdentity.provider_user_id == "google-sub-dup")
+    assert response.status_code == 200, response.text
+    result = await db_session.execute(
+        select(User.email).join(OAuthIdentity, OAuthIdentity.user_id == User.id)
     )
-    assert identity_result.scalar_one_or_none() is None
+    assert result.scalar_one() == "new.person@gmail.com"
 
 
 async def test_google_provider_not_configured_returns_503_without_verifying_token(

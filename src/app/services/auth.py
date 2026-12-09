@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import jwt
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import get_settings
@@ -30,8 +31,22 @@ class AuthError(Exception):
         self.status_code = status_code
 
 
+def normalize_email(email: str) -> str:
+    """Каноническая форма email для хранения и поиска (oauth_unverified_link).
+
+    Email хранится в нижнем регистре без пробелов по краям; уникальность —
+    индекс `uq_users_email_lower` по `lower(email)`. Регистр локальной части
+    формально значим (RFC 5321), но почтовые сервисы его не различают, а
+    регистрозависимая уникальность позволяла занять `Victim@x.com` рядом с
+    `victim@x.com`.
+    """
+    return email.strip().lower()
+
+
 async def get_user_by_email(session: AsyncSession, email: str) -> User | None:
-    result = await session.execute(select(User).where(User.email == email))
+    result = await session.execute(
+        select(User).where(func.lower(User.email) == normalize_email(email))
+    )
     return result.scalar_one_or_none()
 
 
@@ -45,6 +60,7 @@ async def register(
 
     Returns (user, code).
     """
+    email = normalize_email(email)
     existing = await get_user_by_email(session, email)
     if existing is not None:
         raise AuthError("EMAIL_TAKEN", "Пользователь с таким email уже существует", 409)
@@ -55,7 +71,11 @@ async def register(
         name=name,
     )
     session.add(user)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        # Гонка двух регистраций одного адреса: проверку выше прошли обе.
+        raise AuthError("EMAIL_TAKEN", "Пользователь с таким email уже существует", 409) from exc
 
     code = _generate_code()
     expire_minutes = settings.verification_code_expire_minutes
