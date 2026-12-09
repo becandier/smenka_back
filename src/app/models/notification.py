@@ -23,6 +23,7 @@ class NotificationType(enum.StrEnum):
     test_assigned = "test_assigned"
     shift_manual_changed = "shift_manual_changed"
     payroll_adjustment_changed = "payroll_adjustment_changed"
+    penalty_changed = "penalty_changed"  # сотруднику: штраф назначен/изменён/снят/восстановлен
     subscription_expiring = "subscription_expiring"
     subscription_suspended = "subscription_suspended"
     # checklist_notifications

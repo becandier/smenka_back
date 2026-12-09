@@ -4,6 +4,10 @@
 удаление шаблона — soft-delete (`is_deleted = true`): для всех читающих запросов
 снятый штраф/удалённый шаблон невидим. `reason`/`amount`/`currency`/`occurred_at`
 штрафа — снимок на момент создания, не зависящий от дальнейшей судьбы шаблона.
+
+Назначение, фактическая правка, снятие и восстановление штрафа создают сотруднику
+уведомление `penalty_changed` в той же транзакции (`penalty_notifications`); коммитит
+роутер, push отправляет Beat-задача по закоммиченной строке.
 """
 
 import uuid
@@ -15,18 +19,37 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.logging import get_logger
+from src.app.models.notification import NotificationType
 from src.app.models.organization import OrganizationMember
 from src.app.models.penalty import OrganizationPenaltyTemplate, Penalty
 from src.app.models.shift import Shift
 from src.app.models.user import User
 from src.app.services import entitlements
+from src.app.services import notification as notification_service
 from src.app.services import organization as org_service
 from src.app.services.common import ensure_permission
 from src.app.services.shift import ensure_utc, validate_date_range
+from src.app.utils.money import format_money
 
 logger = get_logger(__name__)
 
 PENALTY_CURRENCY = "RUB"
+
+# Поля штрафа, изменение которых в PATCH даёт сотруднику уведомление `updated`.
+_NOTIFY_ON_CHANGE_FIELDS = (
+    "amount_minor",
+    "currency",
+    "reason",
+    "occurred_at",
+    "shift_id",
+    "comment",
+)
+_NOTIFICATION_TITLES = {
+    "created": "Вам назначен штраф",
+    "updated": "Ваш штраф изменён",
+    "deleted": "Ваш штраф снят",
+    "restored": "Ваш штраф восстановлен",
+}
 
 
 class PenaltyError(Exception):
@@ -121,6 +144,43 @@ async def _validate_shift_for_member(
     if shift is None:
         raise PenaltyError("SHIFT_NOT_FOUND", "Смена не найдена", 404)
     return shift
+
+
+async def _member_user_id(session: AsyncSession, member_id: uuid.UUID) -> uuid.UUID:
+    """user_id сотрудника штрафа. Штраф удаляется каскадом вместе с участником,
+    поэтому для существующего штрафа участник всегда есть."""
+    result = await session.execute(
+        select(OrganizationMember.user_id).where(OrganizationMember.id == member_id)
+    )
+    return result.scalar_one()
+
+
+async def _notify_penalty_changed(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    action: str,
+    penalty: Penalty,
+) -> None:
+    """Уведомление сотруднику о штрафе (без commit — транзакцией управляет роутер).
+
+    Ключи `payload` фиксированы контрактом `penalty_notifications` — их читает mobile.
+    """
+    await notification_service.create_notification(
+        session,
+        user_id=user_id,
+        type=NotificationType.penalty_changed.value,
+        title=_NOTIFICATION_TITLES[action],
+        body=f"{penalty.reason} — {format_money(penalty.amount_minor, penalty.currency)}",
+        payload={
+            "penalty_id": str(penalty.id),
+            "action": action,
+            "amount_minor": penalty.amount_minor,
+            "currency": penalty.currency,
+            "occurred_at": penalty.occurred_at.isoformat(),
+        },
+        organization_id=penalty.organization_id,
+    )
 
 
 # --- Шаблоны штрафов ---------------------------------------------------------
@@ -312,6 +372,9 @@ async def create_penalty(
     )
     session.add(penalty)
     await session.flush()
+    await _notify_penalty_changed(
+        session, user_id=member.user_id, action="created", penalty=penalty
+    )
     logger.info(
         "penalty_created",
         org_id=str(org_id),
@@ -391,6 +454,7 @@ async def update_penalty(
     await entitlements.require_feature(session, org, entitlements.PlanFeature.fines)
 
     penalty = await _get_penalty(session, org_id, penalty_id)
+    before = {name: getattr(penalty, name) for name in _NOTIFY_ON_CHANGE_FIELDS}
 
     if "shift_id" in fields:
         new_shift_id = fields["shift_id"]
@@ -411,6 +475,14 @@ async def update_penalty(
         penalty.comment = fields["comment"]
 
     await session.flush()
+    # PATCH без фактических изменений (тот же набор значений) уведомления не даёт.
+    if any(getattr(penalty, name) != value for name, value in before.items()):
+        await _notify_penalty_changed(
+            session,
+            user_id=await _member_user_id(session, penalty.member_id),
+            action="updated",
+            penalty=penalty,
+        )
     logger.info("penalty_updated", org_id=str(org_id), penalty_id=str(penalty_id))
     return penalty
 
@@ -433,6 +505,12 @@ async def delete_penalty(
     penalty.deleted_by_user_id = requester_id
     penalty.deleted_at = datetime.now(UTC)
     await session.flush()
+    await _notify_penalty_changed(
+        session,
+        user_id=await _member_user_id(session, penalty.member_id),
+        action="deleted",
+        penalty=penalty,
+    )
     logger.info(
         "penalty_deleted",
         org_id=str(org_id),
@@ -462,6 +540,12 @@ async def restore_penalty(
     penalty.deleted_by_user_id = None
     penalty.deleted_at = None
     await session.flush()
+    await _notify_penalty_changed(
+        session,
+        user_id=await _member_user_id(session, penalty.member_id),
+        action="restored",
+        penalty=penalty,
+    )
     logger.info("penalty_restored", org_id=str(org_id), penalty_id=str(penalty_id))
     return penalty
 

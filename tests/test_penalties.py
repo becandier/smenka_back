@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
 from src.app.models.member_rate import OrganizationMemberRate, RateType
+from src.app.models.notification import Notification
 from src.app.models.organization import MemberRole, Organization, OrganizationMember
 from src.app.models.penalty import Penalty
 from src.app.models.shift import Shift, ShiftStatus
@@ -909,6 +910,250 @@ async def test_update_penalty_shift_other_member_404(
     )
     assert resp.status_code == 404
     assert _err(resp) == "SHIFT_NOT_FOUND"
+
+
+# --- Уведомления сотруднику (penalty_notifications) --------------------------
+async def _all_notifications(db_session: AsyncSession) -> list[Notification]:
+    """Все уведомления в базе теста (любого типа и получателя), старые первыми."""
+    result = await db_session.execute(select(Notification).order_by(Notification.created_at))
+    return list(result.scalars().all())
+
+
+async def test_create_penalty_notifies_only_employee(
+    client,
+    owner_headers,
+    db_session,
+    org,
+    employee_member,
+    verified_user,
+    admin_member,
+    emp2_member,
+):
+    resp = await _create_penalty(
+        client,
+        owner_headers,
+        org.id,
+        member_id=str(employee_member.id),
+        reason="Опоздание на 25 минут",
+        amount_minor=50000,
+        occurred_at="2026-12-09T08:00:00Z",
+    )
+    assert resp.status_code == 201, resp.text
+
+    # Admin, второй сотрудник и owner той же организации ничего не получают.
+    notifications = await _all_notifications(db_session)
+    assert len(notifications) == 1
+    notification = notifications[0]
+    assert notification.user_id == verified_user.id
+    assert notification.organization_id == org.id
+    assert notification.type == "penalty_changed"
+    assert notification.title == "Вам назначен штраф"
+    assert notification.body == "Опоздание на 25 минут — 500 ₽"
+    assert notification.payload == {
+        "penalty_id": _data(resp)["id"],
+        "action": "created",
+        "amount_minor": 50000,
+        "currency": "RUB",
+        "occurred_at": "2026-12-09T08:00:00+00:00",
+    }
+
+
+async def test_create_penalty_from_template_notification_body(
+    client, owner_headers, db_session, org, employee_member
+):
+    template = await _create_template(client, owner_headers, org.id, "Прогул", 150050)
+    resp = await _create_penalty(
+        client,
+        owner_headers,
+        org.id,
+        member_id=str(employee_member.id),
+        template_id=template["id"],
+        occurred_at="2026-12-09T08:00:00Z",
+    )
+    assert resp.status_code == 201, resp.text
+
+    (notification,) = await _all_notifications(db_session)
+    assert notification.body == "Прогул — 1 500,50 ₽"
+    assert notification.payload["amount_minor"] == 150050
+
+
+async def test_update_penalty_notifies_with_new_values(
+    client, owner_headers, db_session, org, employee_member, verified_user
+):
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    resp = await client.patch(
+        f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
+        headers=owner_headers,
+        json={
+            "reason": "Опоздание на 40 минут",
+            "amount_minor": 123456,
+            "currency": "USD",
+            "occurred_at": "2026-12-09T12:30:00+03:00",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+
+    created, updated = await _all_notifications(db_session)
+    assert created.payload["action"] == "created"
+    assert updated.user_id == verified_user.id
+    assert updated.organization_id == org.id
+    assert updated.type == "penalty_changed"
+    assert updated.title == "Ваш штраф изменён"
+    assert updated.body == "Опоздание на 40 минут — 1 234,56 USD"
+    assert updated.payload == {
+        "penalty_id": p["id"],
+        "action": "updated",
+        "amount_minor": 123456,
+        "currency": "USD",
+        "occurred_at": "2026-12-09T09:30:00+00:00",
+    }
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["amount_minor", "currency", "reason", "occurred_at", "shift_id", "comment"],
+)
+async def test_update_penalty_notifies_on_each_tracked_field(
+    client, owner_headers, db_session, org, employee_member, verified_user, field
+):
+    shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 8, 17, 0, tzinfo=UTC),
+    )
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    new_value = {
+        "amount_minor": 75000,
+        "currency": "USD",
+        "reason": "Опоздание на 40 минут",
+        "occurred_at": "2026-12-09T09:00:00Z",
+        "shift_id": str(shift.id),
+        "comment": "Повторно за неделю",
+    }[field]
+    resp = await client.patch(
+        f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
+        headers=owner_headers,
+        json={field: new_value},
+    )
+    assert resp.status_code == 200, resp.text
+
+    actions = [n.payload["action"] for n in await _all_notifications(db_session)]
+    assert actions == ["created", "updated"]
+
+
+async def test_update_penalty_without_changes_does_not_notify(
+    client, owner_headers, db_session, org, employee_member, verified_user
+):
+    shift = await _make_finished_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        datetime(2026, 12, 8, 17, 0, tzinfo=UTC),
+    )
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            shift_id=str(shift.id),
+            occurred_at="2026-12-09T08:00:00Z",
+            comment="Первое",
+        )
+    )
+    same_values = {
+        "reason": "Опоздание",
+        "amount_minor": 50000,
+        "currency": "RUB",
+        "occurred_at": "2026-12-09T08:00:00Z",
+        "shift_id": str(shift.id),
+        "comment": "Первое",
+    }
+    # Пустой PATCH, тот же набор значений и тот же момент в другом поясе.
+    for body in ({}, same_values, {"occurred_at": "2026-12-09T11:00:00+03:00"}):
+        resp = await client.patch(
+            f"/api/v1/organizations/{org.id}/penalties/{p['id']}",
+            headers=owner_headers,
+            json=body,
+        )
+        assert resp.status_code == 200, resp.text
+
+    actions = [n.payload["action"] for n in await _all_notifications(db_session)]
+    assert actions == ["created"]
+
+
+async def test_delete_and_restore_penalty_notify_employee(
+    client,
+    owner_headers,
+    admin_headers,
+    db_session,
+    org,
+    employee_member,
+    admin_member,
+    verified_user,
+):
+    p = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="Опоздание",
+            amount_minor=50000,
+            occurred_at="2026-12-09T08:00:00Z",
+        )
+    )
+    url = f"/api/v1/organizations/{org.id}/penalties/{p['id']}"
+    # Снимает admin, не автор: получатель всё равно сотрудник штрафа.
+    assert (await client.delete(url, headers=admin_headers)).status_code == 200
+    # Неуспешные операции уведомлений не дают.
+    assert (await client.delete(url, headers=owner_headers)).status_code == 404
+    assert (await client.post(f"{url}/restore", headers=owner_headers)).status_code == 200
+    assert (await client.post(f"{url}/restore", headers=owner_headers)).status_code == 409
+
+    notifications = await _all_notifications(db_session)
+    assert [(n.payload["action"], n.title) for n in notifications] == [
+        ("created", "Вам назначен штраф"),
+        ("deleted", "Ваш штраф снят"),
+        ("restored", "Ваш штраф восстановлен"),
+    ]
+    for notification in notifications:
+        assert notification.user_id == verified_user.id
+        assert notification.organization_id == org.id
+        assert notification.type == "penalty_changed"
+        assert notification.body == "Опоздание — 500 ₽"
+        assert notification.payload == {
+            "penalty_id": p["id"],
+            "action": notification.payload["action"],
+            "amount_minor": 50000,
+            "currency": "RUB",
+            "occurred_at": "2026-12-09T08:00:00+00:00",
+        }
 
 
 # --- my-penalties ------------------------------------------------------------
