@@ -652,7 +652,7 @@ class TestBillingCheckout:
     ):
         """Счёт Старт → Премиум висит, тариф тем временем стал Стандартом: новый
         апгрейд на Премиум стоит дешевле, старый счёт не переиспользуется."""
-        create_mock = _mock_create_payment(monkeypatch, "provider-pay-reuse-source")
+        first_mock = _mock_create_payment(monkeypatch, "provider-pay-reuse-source-1")
         owner, org = await _org_with_sub(
             db_session, "co-reuse-src", plan_code="start", **_active_period(days_left=40)
         )
@@ -670,13 +670,15 @@ class TestBillingCheckout:
         result.scalar_one().plan_code = "standard"
         await db_session.commit()
 
+        second_mock = _mock_create_payment(monkeypatch, "provider-pay-reuse-source-2")
         from_standard = await client.post(
             f"/api/v1/organizations/{org.id}/billing/checkout", headers=headers, json=body
         )
         assert from_standard.status_code == 200, from_standard.text
         assert _data(from_standard)["amount_minor"] == 1_000_000  # (10000-5000) * 2
         assert _data(from_standard)["payment_id"] != _data(from_start)["payment_id"]
-        assert create_mock.await_count == 2
+        first_mock.assert_awaited_once()
+        second_mock.assert_awaited_once()  # новый счёт у провайдера, а не старый
         del owner
 
     async def test_upgrade_amount_matches_options(
