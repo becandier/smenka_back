@@ -28,6 +28,7 @@ from src.app.services.organization_settings import (
     get_late_tolerance_minutes_map,
     get_settings_for_org,
 )
+from src.app.services.penalty import ShiftPenaltiesSummary
 from src.app.services.shift import ShiftIdentity, calculate_worked_seconds, compute_late_seconds
 from src.app.utils.request import get_client_ip
 
@@ -53,6 +54,7 @@ def _shift_to_response(
     identity: ShiftIdentity | None = None,
     checklists_summary: ShiftChecklistsSummary | None = None,
     *,
+    penalties_summary: ShiftPenaltiesSummary | None = None,
     late_tolerance_minutes: int = 0,
     overtime: ShiftOvertimeRequest | None = None,
     created_by_name: str | None = None,
@@ -66,7 +68,9 @@ def _shift_to_response(
     `null`. В орг-контексте `identity` наполняет `user_name` / `display_name` /
     `user_email` / `role` / `custom_role_name`. Аналогично `checklists_summary` заполняется
     ТОЛЬКО в орг-эндпоинтах смен (checklist_reports); в персональном контексте
-    остаётся `null`. `late_tolerance_minutes`/`overtime` — ингредиенты для R5/R6
+    остаётся `null`. `penalties_summary` (shift_penalties_column) — тоже только
+    орг-эндпоинты и только при праве `penalties`/`view`, иначе `null`.
+    `late_tolerance_minutes`/`overtime` — ингредиенты для R5/R6
     (work_schedules), передаются вызывающим кодом (батч без N+1 в списках).
     `is_manual`/`is_edited`/`manual_note`/`edited_at`/`is_deleted` (manual_time_entry)
     читаются прямо со смены — видны и в персональном, и в орг-контексте (R7).
@@ -123,6 +127,15 @@ def _shift_to_response(
                 "required_incomplete": checklists_summary.required_incomplete,
             }
             if checklists_summary is not None
+            else None
+        ),
+        penalties_summary=(
+            {
+                "count": penalties_summary.count,
+                "total_minor": penalties_summary.total_minor,
+                "currency": penalties_summary.currency,
+            }
+            if penalties_summary is not None
             else None
         ),
         work_schedule_id=str(shift.work_schedule_id) if shift.work_schedule_id else None,

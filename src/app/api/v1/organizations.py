@@ -49,6 +49,7 @@ from src.app.services import member_account as member_account_service
 from src.app.services import organization as org_service
 from src.app.services import organization_settings as settings_service
 from src.app.services import overtime as overtime_service
+from src.app.services import penalty as penalty_service
 from src.app.services import shift as shift_service
 from src.app.services import subscription as subscription_service
 from src.app.services.common import (
@@ -837,6 +838,27 @@ async def update_org_settings(
     return ApiResponse.success(_settings_to_response(settings))
 
 
+async def _penalties_summaries(
+    session: SessionDep, org: Organization, user_id: uuid.UUID, shift_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, penalty_service.ShiftPenaltiesSummary] | None:
+    """Сводки штрафов по сменам страницы (shift_penalties_column) или `None`, если
+    у запрашивающего нет права `penalties`/`view` — тогда поле не раскрывает
+    штрафы даже суммой. Тарифный гейтинг (`fines`) не применяется: выписанные
+    штрафы остаются видны после даунгрейда."""
+    if not await has_permission(session, org, user_id, "penalties", "view"):
+        return None
+    return await penalty_service.get_penalties_summary_for_shifts(session, org.id, shift_ids)
+
+
+def _penalties_summary_for(
+    summaries: dict[uuid.UUID, penalty_service.ShiftPenaltiesSummary] | None,
+    shift_id: uuid.UUID,
+) -> penalty_service.ShiftPenaltiesSummary | None:
+    if summaries is None:
+        return None
+    return summaries.get(shift_id, penalty_service.ZERO_SHIFT_PENALTIES_SUMMARY)
+
+
 @router.get(
     "/{org_id}/shifts",
     response_model=ApiResponse[ShiftListResponse],
@@ -939,6 +961,7 @@ async def list_org_shifts(
     overtime_map = await overtime_service.get_latest_overtime_for_shifts(
         session, [s.id for s in shifts]
     )
+    penalties = await _penalties_summaries(session, org, user.id, [s.id for s in shifts])
     return ApiResponse.success(
         ShiftListResponse(
             items=[
@@ -946,6 +969,7 @@ async def list_org_shifts(
                     s,
                     identities.get(s.user_id),
                     summaries.get(s.id, checklist_instance_service.ZERO_SHIFT_CHECKLISTS_SUMMARY),
+                    penalties_summary=_penalties_summary_for(penalties, s.id),
                     late_tolerance_minutes=late_tolerance,
                     overtime=overtime_map.get(s.id),
                     organization_timezone=org.timezone,
@@ -1002,12 +1026,14 @@ async def get_org_shift(
         session, [shift.id]
     )
     overtime_map = await overtime_service.get_latest_overtime_for_shifts(session, [shift.id])
+    penalties = await _penalties_summaries(session, org, user.id, [shift.id])
     late_tolerance = org.settings.late_tolerance_minutes if org.settings is not None else 0
     return ApiResponse.success(
         _shift_to_response(
             shift,
             identities.get(shift.user_id),
             summaries.get(shift.id, checklist_instance_service.ZERO_SHIFT_CHECKLISTS_SUMMARY),
+            penalties_summary=_penalties_summary_for(penalties, shift.id),
             late_tolerance_minutes=late_tolerance,
             overtime=overtime_map.get(shift.id),
             organization_timezone=org.timezone,
