@@ -58,7 +58,7 @@ class Payment(Base):
     )
     # extend (продление) / upgrade (доплата за смену тарифа внутри периода).
     kind: Mapped[str] = mapped_column(String(16))
-    # Тариф, который оплачивается (для upgrade — целевой, всегда premium).
+    # Тариф, который оплачивается (для upgrade — целевой, любой дороже текущего).
     plan_code: Mapped[str] = mapped_column(
         String(32),
         ForeignKey("plans.code", ondelete="RESTRICT"),

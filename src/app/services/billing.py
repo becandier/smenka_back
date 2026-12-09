@@ -36,8 +36,10 @@ logger = get_logger(__name__)
 _PENDING_REUSE_WINDOW = timedelta(minutes=15)
 _POLL_RECONCILE_AFTER_SECONDS = 10
 
+# Причины недоступности конкретного апгрейда (элемент `upgrades[]`). Причина
+# `already_premium` есть только у устаревшего одиночного `upgrade` — для
+# checkout это не 409, а 422: целевой тариф не дороже текущего.
 _UPGRADE_REASON_MESSAGES = {
-    "already_premium": "Организация уже на тарифе Премиум",
     "not_applicable": "Апгрейд недоступен в текущем статусе подписки",
     "no_paid_period": "У организации нет оплаченного периода для апгрейда",
 }
@@ -92,9 +94,9 @@ async def _get_active_billing_period(session: AsyncSession, months: int | None) 
 
 
 # --- Апгрейд: доступность + расчёт (общее для витрины и checkout) --------------
+# Апгрейд — с фактического тарифа подписки на любой активный тариф дороже него
+# (tariff_start). Порядок и «дороже» — по данным (`price_minor`), не по кодам.
 def _upgrade_unavailable_reason(sub: Subscription, status: EffectiveStatus) -> str | None:
-    if sub.plan_code == entitlements.PREMIUM_PLAN_CODE:
-        return "already_premium"
     if status not in (EffectiveStatus.active, EffectiveStatus.past_due):
         return "not_applicable"
     if sub.current_period_end is None:
@@ -114,36 +116,59 @@ class UpgradeOption:
     current_period_end: datetime | None = None
 
 
-async def _build_upgrade_option(
+async def _build_upgrade_options(
     session: AsyncSession, sub: Subscription, now: datetime
-) -> UpgradeOption:
+) -> list[UpgradeOption]:
+    """По элементу на каждый активный тариф дороже текущего тарифа подписки, по
+    возрастанию цены. `to_plan_code`/`to_plan_name` заполнены всегда; сумма и
+    срок — только у доступных. Пустой список — текущий тариф самый дорогой."""
+    current_plan = await entitlements.get_plan(session, sub.plan_code)
+    targets = [
+        plan
+        for plan in await entitlements.list_active_plans_by_price(session)
+        if plan.price_minor > current_plan.price_minor
+    ]
     status = entitlements.compute_effective_status(sub, now)
     reason = _upgrade_unavailable_reason(sub, status)
-    if reason is not None:
-        return UpgradeOption(available=False, reason=reason)
-
     current_period_end = sub.current_period_end
-    if current_period_end is None:
-        # Не должно происходить: `_upgrade_unavailable_reason` уже вернула бы
-        # `no_paid_period` выше. Защита от рассинхронизации двух функций,
-        # без падения — так же, как fail-open в `entitlements.py`.
-        return UpgradeOption(available=False, reason="no_paid_period")
+    if reason is not None or current_period_end is None:
+        # `current_period_end is None` без причины невозможен (`no_paid_period`
+        # выше) — проверка нужна для сужения типа, а не как отдельная ветка.
+        return [
+            UpgradeOption(
+                available=False,
+                reason=reason or "no_paid_period",
+                from_plan_code=current_plan.code,
+                to_plan_code=target.code,
+                to_plan_name=target.name,
+            )
+            for target in targets
+        ]
 
-    standard_plan = await entitlements.get_plan(session, "standard")
-    premium_plan = await entitlements.get_plan(session, entitlements.PREMIUM_PLAN_CODE)
     months_remaining = billing_calc.compute_upgrade_months_remaining(current_period_end, now)
-    amount_minor = billing_calc.compute_upgrade_amount(
-        standard_plan.price_minor, premium_plan.price_minor, months_remaining
-    )
-    return UpgradeOption(
-        available=True,
-        from_plan_code=standard_plan.code,
-        to_plan_code=premium_plan.code,
-        to_plan_name=premium_plan.name,
-        months_remaining=months_remaining,
-        amount_minor=amount_minor,
-        current_period_end=current_period_end,
-    )
+    return [
+        UpgradeOption(
+            available=True,
+            from_plan_code=current_plan.code,
+            to_plan_code=target.code,
+            to_plan_name=target.name,
+            months_remaining=months_remaining,
+            amount_minor=billing_calc.compute_upgrade_amount(
+                current_plan.price_minor, target.price_minor, months_remaining
+            ),
+            current_period_end=current_period_end,
+        )
+        for target in targets
+    ]
+
+
+def _legacy_upgrade_option(upgrades: list[UpgradeOption]) -> UpgradeOption:
+    """Устаревшее одиночное `upgrade` (для админки, открытой во время выкатки):
+    апгрейд до самого дорогого активного тарифа; `already_premium`, если
+    подписка уже на самом дорогом. Удалить вместе с полем отдельной задачей."""
+    if not upgrades:
+        return UpgradeOption(available=False, reason="already_premium")
+    return upgrades[-1]
 
 
 # --- 2. Витрина: что и почём можно оплатить -------------------------------------
@@ -177,13 +202,14 @@ async def get_billing_options(
                 }
             )
 
-    upgrade = await _build_upgrade_option(session, sub, now)
+    upgrades = await _build_upgrade_options(session, sub, now)
 
     return {
         "currency": "RUB",
         "current_plan_code": sub.plan_code,
         "extend": extend_items,
-        "upgrade": asdict(upgrade),
+        "upgrades": [asdict(option) for option in upgrades],
+        "upgrade": asdict(_legacy_upgrade_option(upgrades)),
     }
 
 
@@ -251,9 +277,12 @@ async def create_checkout(
         amount_minor = calc.amount_minor
         target_plan_code = plan.code
     else:
-        if plan_code not in (entitlements.PREMIUM_PLAN_CODE,):
-            raise PaymentError("VALIDATION_ERROR", "Апгрейд доступен только на тариф Премиум", 422)
-        option = await _build_upgrade_option(session, sub, now)
+        upgrades = await _build_upgrade_options(session, sub, now)
+        option = next((o for o in upgrades if o.to_plan_code == plan_code), None)
+        if option is None:
+            raise PaymentError(
+                "VALIDATION_ERROR", "Апгрейд возможен только на более дорогой тариф", 422
+            )
         months_remaining = option.months_remaining
         upgrade_amount_minor = option.amount_minor
         upgrade_plan_code = option.to_plan_code
@@ -487,8 +516,27 @@ async def apply_payment(
         sub.last_expiry_notice_days = None
         note = f"{months} мес, -{payment.discount_percent}% (онлайн-оплата)"
     else:
-        sub.plan_code = payment.plan_code
-        note = f"апгрейд до Премиума, {payment.months} мес (онлайн-оплата)"
+        target_plan = await entitlements.get_plan(session, payment.plan_code)
+        current_plan = await entitlements.get_plan(session, sub.plan_code)
+        if target_plan.price_minor < current_plan.price_minor:
+            # Устаревший апгрейд: пока платёж висел, подписка ушла на тариф
+            # дороже целевого (например, оплачены два апгрейда Старт → Стандарт и
+            # Старт → Премиум, второй пришёл раньше). Применить — значит молча
+            # понизить тариф. Как с удалённой организацией: succeeded, но не
+            # применяем, `applied_at` остаётся NULL; возврат — вручную в ЛК ЮKassa.
+            payment.status = PaymentStatus.succeeded.value
+            payment.paid_at = paid_at
+            await session.flush()
+            logger.error(
+                "billing_upgrade_target_below_current_plan",
+                org_id=str(payment.organization_id),
+                payment_id=str(payment.id),
+                payment_plan_code=payment.plan_code,
+                subscription_plan_code=sub.plan_code,
+            )
+            return payment
+        sub.plan_code = target_plan.code
+        note = f"апгрейд до тарифа {target_plan.name}, {payment.months} мес (онлайн-оплата)"
 
     await session.flush()
 

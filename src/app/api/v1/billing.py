@@ -55,9 +55,10 @@ async def get_billing_config(user: CurrentUserDep) -> ApiResponse:
 @router.get(
     "/organizations/{org_id}/billing/options",
     summary="Витрина: что и почём можно оплатить",
-    description="Продление (1/3/6 мес со скидкой 0/5/10%) по обоим тарифам + доступность и "
-    "сумма апгрейда Стандарт→Премиум. Доступно владельцу и admin. Работает и в suspended — "
-    "billing/* не подпадает под проверку активной подписки.",
+    description="Продление (1/3/6 мес со скидкой 0/5/10%) по всем активным тарифам + "
+    "`upgrades` — доступность и сумма апгрейда на каждый тариф дороже текущего "
+    "(`upgrade` — устаревшее поле: апгрейд до самого дорогого). Доступно владельцу и admin. "
+    "Работает и в suspended — billing/* не подпадает под проверку активной подписки.",
 )
 async def get_billing_options(
     org_id: uuid.UUID,

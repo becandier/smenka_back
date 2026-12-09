@@ -36,7 +36,15 @@ class BillingOptionsResponse(BaseModel):
     currency: str
     current_plan_code: str
     extend: list[BillingExtendOption]
-    upgrade: BillingUpgradeOption
+    # По элементу на каждый активный тариф дороже текущего, по возрастанию цены;
+    # пустой — текущий тариф самый дорогой (tariff_start).
+    upgrades: list[BillingUpgradeOption]
+    upgrade: BillingUpgradeOption = Field(
+        deprecated=(
+            "Апгрейд до самого дорогого тарифа — для админки, открытой во время "
+            "выкатки tariff_start. Используйте `upgrades`; поле будет удалено."
+        )
+    )
 
 
 class BillingCheckoutRequest(BaseModel):
