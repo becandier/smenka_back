@@ -21,6 +21,7 @@ from src.app.models.shift import Shift, ShiftStatus
 from src.app.models.user import User
 
 RATE_EFF_JAN = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+NB = "\u00a0"  # неразрывный пробел в суммах уведомлений (utils/money.format_money)
 
 
 # --- helpers -----------------------------------------------------------------
@@ -948,7 +949,7 @@ async def test_create_penalty_notifies_only_employee(
     assert notification.organization_id == org.id
     assert notification.type == "penalty_changed"
     assert notification.title == "Вам назначен штраф"
-    assert notification.body == "Опоздание на 25 минут — 500 ₽"
+    assert notification.body == f"Опоздание на 25 минут — 500{NB}₽"
     assert notification.payload == {
         "penalty_id": _data(resp)["id"],
         "action": "created",
@@ -973,7 +974,7 @@ async def test_create_penalty_from_template_notification_body(
     assert resp.status_code == 201, resp.text
 
     (notification,) = await _all_notifications(db_session)
-    assert notification.body == "Прогул — 1 500,50 ₽"
+    assert notification.body == f"Прогул — 1{NB}500,50{NB}₽"
     assert notification.payload["amount_minor"] == 150050
 
 
@@ -1009,7 +1010,7 @@ async def test_update_penalty_notifies_with_new_values(
     assert updated.organization_id == org.id
     assert updated.type == "penalty_changed"
     assert updated.title == "Ваш штраф изменён"
-    assert updated.body == "Опоздание на 40 минут — 1 234,56 USD"
+    assert updated.body == f"Опоздание на 40 минут — 1{NB}234,56{NB}USD"
     assert updated.payload == {
         "penalty_id": p["id"],
         "action": "updated",
@@ -1176,7 +1177,7 @@ async def test_delete_and_restore_penalty_notify_employee(
         assert notification.user_id == user_id
         assert notification.organization_id == org_id
         assert notification.type == "penalty_changed"
-        assert notification.body == "Опоздание — 500 ₽"
+        assert notification.body == f"Опоздание — 500{NB}₽"
         assert notification.payload == {
             "penalty_id": p["id"],
             "action": notification.payload["action"],
