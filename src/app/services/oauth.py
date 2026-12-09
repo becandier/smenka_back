@@ -134,8 +134,10 @@ async def _link_or_register_user(
             user.is_verified = True
         await session.flush()
         if credentials_dropped:
-            # После flush: при IntegrityError привязки (повторный запрос с тем же
-            # sub) транзакция откатится, и лог не должен утверждать обратное.
+            # После flush: конфликт уникальности привязки (гонка двух входов с
+            # одним sub — uq_oauth_identity_provider_sub) всплывает на flush, и до
+            # лога дело не доходит. Коммит делает эндпоинт позже; если сорвётся он,
+            # warning останется без изменений в БД — для сигнала это допустимо.
             logger.warning("oauth_link_unverified_user_credentials_dropped", user_id=str(user.id))
         return user
 
