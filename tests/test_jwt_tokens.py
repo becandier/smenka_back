@@ -53,13 +53,16 @@ def _legacy_token(
     header: dict[str, Any] | None = None,
 ) -> str:
     """Токен в сериализации python-jose: заголовок с отсортированными ключами,
-    компактный JSON без пробелов, base64url без padding, подпись HMAC-SHA256."""
-    header_json = json.dumps(
-        header or {"alg": "HS256", "typ": "JWT"}, separators=(",", ":"), sort_keys=True
-    )
+    компактный JSON без пробелов, base64url без padding, подпись HMAC (SHA-512 для
+    `alg=HS512`, иначе SHA-256). Для `alg=none` подпись отрезается."""
+    header = header or {"alg": "HS256", "typ": "JWT"}
+    header_json = json.dumps(header, separators=(",", ":"), sort_keys=True)
     payload_json = json.dumps(claims, separators=(",", ":"))
     signing_input = f"{_b64url(header_json.encode())}.{_b64url(payload_json.encode())}"
-    signature = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
+    if header["alg"] == "none":
+        return f"{signing_input}."
+    digest = hashlib.sha512 if header["alg"] == "HS512" else hashlib.sha256
+    signature = hmac.new(secret.encode(), signing_input.encode(), digest).digest()
     return f"{signing_input}.{_b64url(signature)}"
 
 
@@ -209,10 +212,10 @@ async def test_invalid_access_tokens_rejected(client: AsyncClient, verified_user
             {"sub": sub, "exp": live}, "another-secret-0123456789-abcdef"
         ),
         "refresh_as_access": create_refresh_token(sub),
-        "alg_none": _legacy_token(
-            {"sub": sub, "exp": live}, secret, header={"alg": "none"}
-        ).rsplit(".", 1)[0]
-        + ".",
+        "alg_none": _legacy_token({"sub": sub, "exp": live}, secret, header={"alg": "none"}),
+        "hs512_same_secret": _legacy_token(
+            {"sub": sub, "exp": live}, secret, header={"alg": "HS512", "typ": "JWT"}
+        ),
         "non_string_sub": _legacy_token({"sub": 12345, "exp": live}, secret),
         "missing_sub": _legacy_token({"exp": live}, secret),
         "garbage": "garbage.token.here",
@@ -223,21 +226,45 @@ async def test_invalid_access_tokens_rejected(client: AsyncClient, verified_user
         assert resp.json()["error"]["code"] == "INVALID_TOKEN", name
 
 
-async def test_invalid_refresh_tokens_rejected(client: AsyncClient, verified_user: User) -> None:
+async def test_invalid_refresh_tokens_rejected(
+    client: AsyncClient, db_session: AsyncSession, verified_user: User
+) -> None:
     secret = get_settings().secret_key
     sub = str(verified_user.id)
-    refresh_claims = {"sub": sub, "type": "refresh", "jti": str(uuid.uuid4())}
+    live = _exp(timedelta(days=1))
+
+    def refresh_claims(**overrides: Any) -> dict[str, Any]:
+        claims: dict[str, Any] = {"sub": sub, "exp": live, "type": "refresh"}
+        claims["jti"] = str(uuid.uuid4())  # каждому токену — своя строка в БД
+        claims.update(overrides)
+        return claims
+
     bad_tokens = {
-        "expired": _legacy_token({**refresh_claims, "exp": _exp(timedelta(days=-1))}, secret),
-        "foreign_signature": _legacy_token(
-            {**refresh_claims, "exp": _exp(timedelta(days=1))}, "another-secret-0123456789-abcdef"
-        ),
+        "expired": _legacy_token(refresh_claims(exp=_exp(timedelta(days=-1))), secret),
+        "foreign_signature": _legacy_token(refresh_claims(), "another-secret-0123456789-abcdef"),
         "access_as_refresh": create_access_token(sub),
+        "alg_none": _legacy_token(refresh_claims(), secret, header={"alg": "none"}),
+        "hs512_same_secret": _legacy_token(
+            refresh_claims(), secret, header={"alg": "HS512", "typ": "JWT"}
+        ),
+        "non_string_sub": _legacy_token(refresh_claims(sub=12345), secret),
         "missing_sub": _legacy_token(
-            {"type": "refresh", "jti": str(uuid.uuid4()), "exp": _exp(timedelta(days=1))}, secret
+            {key: value for key, value in refresh_claims().items() if key != "sub"}, secret
         ),
         "garbage": "garbage.token.here",
     }
+    # Каждый токен лежит в refresh_tokens неотозванным: отказать может только
+    # разбор JWT, а не поиск по БД — иначе тест не отличил бы одно от другого.
+    for token in bad_tokens.values():
+        db_session.add(
+            RefreshToken(
+                user_id=verified_user.id,
+                token=token,
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+            )
+        )
+    await db_session.commit()
+
     for name, token in bad_tokens.items():
         resp = await _refresh(client, token)
         assert resp.status_code == 401, (name, resp.text)
