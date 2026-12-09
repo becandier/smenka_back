@@ -144,10 +144,23 @@ async def _seed_plans(conn) -> None:
     """`plans` (tariffs) — статичный справочник, в проде сидируется миграцией,
     не рантаймом приложения. Тестовая БД поднимается из ORM-метаданных
     (`create_all`), а не через Alembic, поэтому сидируем вручную — иначе
-    любое создание организации падает на FK `subscriptions.plan_code`."""
+    любое создание организации падает на FK `subscriptions.plan_code`.
+    Значения повторяют миграции `add_plans` + `add_start_plan` (tariff_start)."""
     await conn.execute(
         Plan.__table__.insert(),
         [
+            {
+                "code": "start",
+                "name": "Старт",
+                "price_minor": 250000,
+                "currency": "RUB",
+                "max_employees": 5,
+                "max_locations": 1,
+                "feature_fines": False,
+                "feature_test_import": False,
+                "sort_order": 5,
+                "is_active": True,
+            },
             {
                 "code": "standard",
                 "name": "Стандарт",
@@ -155,7 +168,7 @@ async def _seed_plans(conn) -> None:
                 "currency": "RUB",
                 "max_employees": 15,
                 "max_locations": 3,
-                "feature_fines": False,
+                "feature_fines": True,
                 "feature_test_import": False,
                 "sort_order": 10,
                 "is_active": True,

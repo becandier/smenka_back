@@ -7,9 +7,10 @@
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -23,7 +24,8 @@ from src.app.models.organization import Organization
 from src.app.models.payment import Payment, PaymentStatus
 from src.app.models.subscription import Subscription, SubscriptionEvent
 from src.app.models.user import User
-from src.app.services import yookassa_client
+from src.app.services import billing as billing_service
+from src.app.services import entitlements, yookassa_client
 
 settings = get_settings()
 
@@ -109,6 +111,7 @@ async def _make_subscription(
     status: str = "active",
     current_period_start: datetime | None = None,
     current_period_end: datetime | None = None,
+    trial_ends_at: datetime | None = None,
 ) -> Subscription:
     sub = Subscription(
         organization_id=org_id,
@@ -116,6 +119,7 @@ async def _make_subscription(
         status=status,
         current_period_start=current_period_start,
         current_period_end=current_period_end,
+        trial_ends_at=trial_ends_at,
     )
     db_session.add(sub)
     await db_session.commit()
@@ -375,6 +379,639 @@ class TestWebhookAmountMismatch:
         assert payment is not None
         assert payment.applied_at is None
         del owner
+
+
+async def _org_with_start_sub(
+    db_session: AsyncSession, email_prefix: str
+) -> tuple[User, Organization, Subscription]:
+    owner = await _make_user(db_session, f"{email_prefix}@example.com", "Owner")
+    org = await _make_org(db_session, owner.id, f"{email_prefix}-org")
+    now = datetime.now(UTC)
+    sub = await _make_subscription(
+        db_session,
+        org.id,
+        plan_code="start",
+        status="active",
+        current_period_start=now - timedelta(days=10),
+        current_period_end=now + timedelta(days=40),
+    )
+    return owner, org, sub
+
+
+@dataclass
+class _Checkout:
+    payment_id: str
+    amount_minor: int
+    provider_payment_id: str
+    metadata: dict[str, str]
+
+
+async def _checkout(
+    client: AsyncClient,
+    org: Organization,
+    headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    provider_payment_id: str,
+    body: dict[str, Any],
+) -> _Checkout:
+    """Checkout через API; metadata — ровно то, что ушло провайдеру (её же
+    провайдер вернёт при опросе платежа)."""
+    create_mock = _mock_create_payment(monkeypatch, provider_payment_id)
+    resp = await client.post(
+        f"/api/v1/organizations/{org.id}/billing/checkout", headers=headers, json=body
+    )
+    assert resp.status_code == 200, resp.text
+    await_args = create_mock.await_args
+    assert await_args is not None
+    return _Checkout(
+        payment_id=_data(resp)["payment_id"],
+        amount_minor=_data(resp)["amount_minor"],
+        provider_payment_id=provider_payment_id,
+        metadata=dict(await_args.args[2]["metadata"]),
+    )
+
+
+async def _pay(
+    client: AsyncClient,
+    org: Organization,
+    monkeypatch: pytest.MonkeyPatch,
+    checkout: _Checkout,
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Провайдер сообщает об успешной оплате checkout'а (вебхук → опрос → применение)."""
+    payload = _succeeded_payload(
+        checkout.provider_payment_id, checkout.payment_id, org.id, checkout.amount_minor
+    )
+    payload["metadata"] = metadata if metadata is not None else checkout.metadata
+    _mock_get_payment(monkeypatch, payload)
+    resp = await _post_webhook(
+        client, _webhook_body("payment.succeeded", {"id": checkout.provider_payment_id})
+    )
+    assert resp.status_code == 200
+
+
+async def _paid_online_events(
+    db_session: AsyncSession, org_id: uuid.UUID
+) -> list[SubscriptionEvent]:
+    result = await db_session.execute(
+        select(SubscriptionEvent).where(
+            SubscriptionEvent.organization_id == org_id,
+            SubscriptionEvent.type == "paid_online",
+        )
+    )
+    return list(result.scalars().all())
+
+
+async def _payment(db_session: AsyncSession, checkout: _Checkout) -> Payment:
+    payment = await db_session.get(Payment, uuid.UUID(checkout.payment_id))
+    assert payment is not None
+    return payment
+
+
+_UPGRADE_TO_STANDARD = {"kind": "upgrade", "plan_code": "standard"}
+_UPGRADE_TO_PREMIUM = {"kind": "upgrade", "plan_code": "premium"}
+
+
+@pytest.fixture
+def billing_log(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Логгер модуля billing: причина пропуска платежа видна только в логе."""
+    log = MagicMock()
+    monkeypatch.setattr(billing_service, "logger", log)
+    return log
+
+
+def _not_applied(log: MagicMock) -> list[tuple[str, str]]:
+    """(событие, reason) пропущенных при применении платежей."""
+    return [
+        (call.args[0], call.kwargs["reason"])
+        for call in log.error.call_args_list
+        if call.args and str(call.args[0]).endswith("_not_applied")
+    ]
+
+
+class TestWebhookTariffStart:
+    """tariff_start: применение оплаты апгрейда ставит тариф из платежа, а не
+    Премиум; период не сдвигается. Апгрейд, посчитанный от тарифа, на котором
+    подписки уже нет, не применяется. Продление Старта — как у остальных."""
+
+    @pytest.mark.parametrize(
+        ("target_plan", "target_name"), [("standard", "Стандарт"), ("premium", "Премиум")]
+    )
+    async def test_upgrade_from_start_applies_payment_plan(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        target_plan: str,
+        target_name: str,
+    ):
+        prefix = f"wh-up-{target_plan}"
+        owner, org, sub = await _org_with_start_sub(db_session, prefix)
+        period_end_before = sub.current_period_end
+        headers = await _login(client, f"{prefix}@example.com")
+        checkout = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            f"provider-{prefix}",
+            {"kind": "upgrade", "plan_code": target_plan},
+        )
+        assert checkout.metadata["from_plan_code"] == "start"
+
+        await _pay(client, org, monkeypatch, checkout)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == target_plan
+        assert sub.current_period_end == period_end_before
+        payment = await _payment(db_session, checkout)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is not None
+        events = await _paid_online_events(db_session, org.id)
+        assert len(events) == 1
+        assert (events[0].from_plan_code, events[0].to_plan_code) == ("start", target_plan)
+        assert events[0].note == f"апгрейд до тарифа {target_name}, 2 мес (онлайн-оплата)"
+        del owner
+
+    async def test_upgrade_counted_from_previous_plan_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Оплачены два апгрейда со Старта: Стандарт применился, а доплата за
+        Премиум посчитана от Старта — переплата. Не применяем, succeeded без
+        `applied_at`, разбор и возврат — вручную."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-up-two")
+        headers = await _login(client, "wh-up-two@example.com")
+        to_standard = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-two-std", _UPGRADE_TO_STANDARD
+        )
+        to_premium = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-two-prem", _UPGRADE_TO_PREMIUM
+        )
+
+        await _pay(client, org, monkeypatch, to_standard)
+        await _pay(client, org, monkeypatch, to_premium)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        assert (await _payment(db_session, to_standard)).applied_at is not None
+        premium_payment = await _payment(db_session, to_premium)
+        assert premium_payment.status == PaymentStatus.succeeded.value
+        assert premium_payment.applied_at is None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+        assert _not_applied(billing_log) == [
+            ("billing_upgrade_not_applied", "source_plan_changed")
+        ]
+        del owner
+
+    async def test_upgrade_after_manual_plan_change_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Пока платёж за апгрейд Старт → Стандарт висел, super_admin перевёл
+        подписку на Премиум: доплата посчитана от Старта, поздняя оплата не
+        применяется (и не понижает тариф)."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-up-stale")
+        headers = await _login(client, "wh-up-stale@example.com")
+        checkout = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-stale", _UPGRADE_TO_STANDARD
+        )
+        sub.plan_code = "premium"
+        await db_session.commit()
+
+        await _pay(client, org, monkeypatch, checkout)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "premium"
+        payment = await _payment(db_session, checkout)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is None
+        assert await _paid_online_events(db_session, org.id) == []
+        assert _not_applied(billing_log) == [
+            ("billing_upgrade_not_applied", "source_plan_changed")
+        ]
+        del owner
+
+    async def test_duplicate_upgrade_payment_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Два счёта на один апгрейд (второй — после окна переиспользования):
+        второй оплаченный не применяется молча, а уходит на ручной возврат."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-up-dup")
+        headers = await _login(client, "wh-up-dup@example.com")
+        first = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-dup-1", _UPGRADE_TO_STANDARD
+        )
+        first_payment = await _payment(db_session, first)
+        first_payment.created_at = datetime.now(UTC) - timedelta(minutes=20)
+        await db_session.commit()
+        second = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-dup-2", _UPGRADE_TO_STANDARD
+        )
+        assert second.payment_id != first.payment_id
+
+        await _pay(client, org, monkeypatch, first)
+        await _pay(client, org, monkeypatch, second)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        assert (await _payment(db_session, first)).applied_at is not None
+        second_payment = await _payment(db_session, second)
+        assert second_payment.status == PaymentStatus.succeeded.value
+        assert second_payment.applied_at is None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+        assert _not_applied(billing_log) == [
+            ("billing_upgrade_not_applied", "source_plan_changed")
+        ]
+        del owner
+
+    @pytest.mark.parametrize(
+        ("plan_at_payment", "skip_reason"),
+        [("standard", None), ("premium", "target_not_more_expensive")],
+    )
+    async def test_legacy_upgrade_without_from_plan_code(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+        plan_at_payment: str,
+        skip_reason: str | None,
+    ):
+        """Платёж, созданный до выкатки, не несёт `from_plan_code`: применяется,
+        только если целевой тариф дороже текущего (повторный Премиум — нет)."""
+        prefix = f"wh-up-legacy-{plan_at_payment}"
+        owner, org, sub = await _org_with_start_sub(db_session, prefix)
+        sub.plan_code = "standard"
+        await db_session.commit()
+        headers = await _login(client, f"{prefix}@example.com")
+        checkout = await _checkout(
+            client, org, headers, monkeypatch, f"provider-{prefix}", _UPGRADE_TO_PREMIUM
+        )
+        sub.plan_code = plan_at_payment
+        await db_session.commit()
+        legacy_metadata = {k: v for k, v in checkout.metadata.items() if k != "from_plan_code"}
+
+        await _pay(client, org, monkeypatch, checkout, metadata=legacy_metadata)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "premium"
+        payment = await _payment(db_session, checkout)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert (payment.applied_at is None) is (skip_reason is not None)
+        expected = [] if skip_reason is None else [("billing_upgrade_not_applied", skip_reason)]
+        assert _not_applied(billing_log) == expected
+        del owner
+
+    async def test_extend_start_applies_and_advances_period(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-ext-start")
+        period_end_before = sub.current_period_end
+        assert period_end_before is not None
+        headers = await _login(client, "wh-ext-start@example.com")
+        checkout = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-ext-start",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+        assert checkout.amount_minor == 250_000
+        assert "from_plan_code" not in checkout.metadata
+
+        await _pay(client, org, monkeypatch, checkout)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.status == "active"
+        assert sub.current_period_end == entitlements.add_months(period_end_before, 1)
+        assert (await _payment(db_session, checkout)).applied_at is not None
+        del owner
+
+    async def test_upgrade_target_not_more_expensive_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Платёж без `from_plan_code` (до tariff_start) на апгрейд до Стандарта,
+        а подписка уже на Стандарте: целевой тариф не дороже текущего."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-up-not-pricier")
+        headers = await _login(client, "wh-up-not-pricier@example.com")
+        checkout = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-not-pricier", _UPGRADE_TO_STANDARD
+        )
+        sub.plan_code = "standard"
+        await db_session.commit()
+        legacy_metadata = {k: v for k, v in checkout.metadata.items() if k != "from_plan_code"}
+
+        await _pay(client, org, monkeypatch, checkout, metadata=legacy_metadata)
+
+        assert (await _payment(db_session, checkout)).applied_at is None
+        assert _not_applied(billing_log) == [
+            ("billing_upgrade_not_applied", "target_not_more_expensive")
+        ]
+        del owner
+
+    async def test_stale_upgrade_after_extend_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Счёт на апгрейд посчитан за 2 месяца остатка; потом оплачено продление
+        Старта на 6 мес. Старая ссылка на апгрейд дала бы Стандарт на ~8 мес по
+        цене двух — не применяется."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-up-after-ext")
+        headers = await _login(client, "wh-up-after-ext@example.com")
+        upgrade = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-up-after-ext-up", _UPGRADE_TO_STANDARD
+        )
+        assert (await _payment(db_session, upgrade)).months == 2
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-up-after-ext-ext",
+            {"kind": "extend", "plan_code": "start", "months": 6},
+        )
+        await _pay(client, org, monkeypatch, extend)
+        await db_session.refresh(sub)
+        period_end_after_extend = sub.current_period_end
+
+        await _pay(client, org, monkeypatch, upgrade)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.current_period_end == period_end_after_extend
+        upgrade_payment = await _payment(db_session, upgrade)
+        assert upgrade_payment.status == PaymentStatus.succeeded.value
+        assert upgrade_payment.applied_at is None
+        assert _not_applied(billing_log) == [("billing_upgrade_not_applied", "period_changed")]
+        del owner
+
+    async def test_stale_extend_of_start_after_upgrade_is_not_applied(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Счёт на продление Старта выставлен до апгрейда на Стандарт; оплачен
+        после — в оплаченный период Стандарта он понизил бы тариф."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-ext-after-up")
+        headers = await _login(client, "wh-ext-after-up@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-ext-after-up-ext",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+        upgrade = await _checkout(
+            client, org, headers, monkeypatch, "provider-wh-ext-after-up-up", _UPGRADE_TO_STANDARD
+        )
+        await _pay(client, org, monkeypatch, upgrade)
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        period_end_after_upgrade = sub.current_period_end
+
+        await _pay(client, org, monkeypatch, extend)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        assert sub.current_period_end == period_end_after_upgrade
+        extend_payment = await _payment(db_session, extend)
+        assert extend_payment.status == PaymentStatus.succeeded.value
+        assert extend_payment.applied_at is None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+        assert _not_applied(billing_log) == [
+            ("billing_extend_not_applied", "plan_changed_during_paid_period")
+        ]
+        del owner
+
+    async def test_skipped_payment_is_not_applied_on_redelivery_after_period_end(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Пропуск окончательный: правило оплаченного периода зависит от времени,
+        и повторная доставка вебхука после конца периода (или после ручного
+        возврата) не должна применить отклонённый платёж."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-skip-redeliver")
+        headers = await _login(client, "wh-skip-redeliver@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-skip-redeliver-ext",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+        upgrade = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-skip-redeliver-up",
+            _UPGRADE_TO_STANDARD,
+        )
+        await _pay(client, org, monkeypatch, upgrade)
+        await _pay(client, org, monkeypatch, extend)
+        assert _not_applied(billing_log) == [
+            ("billing_extend_not_applied", "plan_changed_during_paid_period")
+        ]
+
+        await db_session.refresh(sub)
+        ended_at = datetime.now(UTC) - timedelta(days=1)
+        sub.current_period_end = ended_at
+        await db_session.commit()
+
+        await _pay(client, org, monkeypatch, extend)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        assert sub.current_period_end == ended_at
+        extend_payment = await _payment(db_session, extend)
+        assert extend_payment.status == PaymentStatus.succeeded.value
+        assert extend_payment.applied_at is None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+        assert len(_not_applied(billing_log)) == 1
+        del owner
+
+
+async def _org_with_sub(
+    db_session: AsyncSession, email_prefix: str, **sub_fields: Any
+) -> tuple[Organization, Subscription]:
+    owner = await _make_user(db_session, f"{email_prefix}@example.com", "Owner")
+    org = await _make_org(db_session, owner.id, f"{email_prefix}-org")
+    sub = await _make_subscription(db_session, org.id, **sub_fields)
+    return org, sub
+
+
+class TestWebhookExtendApplied:
+    """Главный путь: продление на другой тариф вне оплаченного периода
+    применяется. Ломается, если запрет `_extend_plan_locked` расширить на
+    trialing/past_due."""
+
+    async def test_trial_on_premium_extends_start_from_trial_end(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        trial_ends_at = datetime.now(UTC) + timedelta(days=7)
+        org, sub = await _org_with_sub(
+            db_session,
+            "wh-trial-start",
+            plan_code="premium",
+            status="trialing",
+            trial_ends_at=trial_ends_at,
+        )
+        headers = await _login(client, "wh-trial-start@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-trial-start",
+            {"kind": "extend", "plan_code": "start", "months": 3},
+        )
+
+        await _pay(client, org, monkeypatch, extend)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.status == "active"
+        assert sub.current_period_end == entitlements.add_months(trial_ends_at, 3)
+        payment = await _payment(db_session, extend)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is not None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+
+    async def test_past_due_standard_extends_start_from_now(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        now = datetime.now(UTC)
+        org, sub = await _org_with_sub(
+            db_session,
+            "wh-pastdue-start",
+            plan_code="standard",
+            status="active",
+            current_period_start=now - timedelta(days=33),
+            current_period_end=now - timedelta(days=2),
+        )
+        assert entitlements.compute_effective_status(sub) == entitlements.EffectiveStatus.past_due
+        headers = await _login(client, "wh-pastdue-start@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-pastdue-start",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+
+        before = datetime.now(UTC)
+        await _pay(client, org, monkeypatch, extend)
+        after = datetime.now(UTC)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "start"
+        assert sub.status == "active"
+        assert sub.current_period_end is not None
+        assert (
+            entitlements.add_months(before, 1)
+            <= sub.current_period_end
+            <= entitlements.add_months(after, 1)
+        )
+        payment = await _payment(db_session, extend)
+        assert payment.status == PaymentStatus.succeeded.value
+        assert payment.applied_at is not None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+
+    @pytest.mark.parametrize("plan_code", ["standard", "start"])
+    async def test_canceled_with_future_period_end_extends_from_now(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        plan_code: str,
+    ):
+        """Отменённая подписка с ещё не наступившим `current_period_end`:
+        период от `now`, остаток отменённого периода не дарится."""
+        now = datetime.now(UTC)
+        prefix = f"wh-canceled-{plan_code}"
+        org, sub = await _org_with_sub(
+            db_session,
+            prefix,
+            plan_code="standard",
+            status="canceled",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        headers = await _login(client, f"{prefix}@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            f"provider-{prefix}",
+            {"kind": "extend", "plan_code": plan_code, "months": 1},
+        )
+
+        before = datetime.now(UTC)
+        await _pay(client, org, monkeypatch, extend)
+        after = datetime.now(UTC)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == plan_code
+        assert sub.status == "active"
+        assert sub.current_period_end is not None
+        assert (
+            entitlements.add_months(before, 1)
+            <= sub.current_period_end
+            <= entitlements.add_months(after, 1)
+        )
+        assert (await _payment(db_session, extend)).applied_at is not None
 
 
 class TestWebhookCanceled:

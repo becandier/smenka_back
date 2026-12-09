@@ -49,20 +49,27 @@ def _err(resp: Any) -> str:
 
 
 class TestPlansEndpoint:
-    async def test_list_plans_returns_two_active_plans_sorted(
+    async def test_list_plans_returns_three_active_plans_sorted(
         self, client: AsyncClient, auth_headers: dict[str, str]
     ):
         resp = await client.get("/api/v1/plans", headers=auth_headers)
         assert resp.status_code == 200
         items = _data(resp)["items"]
-        assert [i["code"] for i in items] == ["standard", "premium"]
-        standard = items[0]
+        assert [i["code"] for i in items] == ["start", "standard", "premium"]
+        start = items[0]
+        assert start["name"] == "Старт"
+        assert start["price_minor"] == 250000
+        assert start["currency"] == "RUB"
+        assert start["limits"] == {"max_employees": 5, "max_locations": 1}
+        assert start["features"] == {"fines": False, "test_import": False}
+        assert start["sort_order"] == 5
+        standard = items[1]
         assert standard["name"] == "Стандарт"
         assert standard["price_minor"] == 500000
         assert standard["currency"] == "RUB"
         assert standard["limits"] == {"max_employees": 15, "max_locations": 3}
-        assert standard["features"] == {"fines": False, "test_import": False}
-        premium = items[1]
+        assert standard["features"] == {"fines": True, "test_import": False}
+        premium = items[2]
         assert premium["limits"] == {"max_employees": None, "max_locations": None}
         assert premium["features"] == {"fines": True, "test_import": True}
 

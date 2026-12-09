@@ -1,5 +1,5 @@
 """Чистые расчётные функции биллинга (`online_payments`): скидка за период
-продления, доплата за апгрейд Стандарт → Премиум. Без побочных эффектов и
+продления, доплата за апгрейд на более дорогой тариф. Без побочных эффектов и
 обращений к БД/сети — намеренно вынесены отдельно, чтобы формулы из
 `backend.md` («Бизнес-правила») были протестированы напрямую, а не только
 через HTTP-эндпоинты.
@@ -62,8 +62,8 @@ def compute_upgrade_months_remaining(current_period_end: datetime, now: datetime
 
 
 def compute_upgrade_amount(
-    standard_price_minor: int, premium_price_minor: int, months_remaining: int
+    from_price_minor: int, to_price_minor: int, months_remaining: int
 ) -> int:
-    """`(price(premium) − price(standard)) × months_remaining`. Скидка периода
-    к доплате не применяется — она уже учтена в исходном платеже."""
-    return (premium_price_minor - standard_price_minor) * months_remaining
+    """`(price(целевой) − price(текущий тариф подписки)) × months_remaining`.
+    Скидка периода к доплате не применяется — она уже учтена в исходном платеже."""
+    return (to_price_minor - from_price_minor) * months_remaining

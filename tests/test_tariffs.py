@@ -127,12 +127,65 @@ async def _make_subscription(
     return sub
 
 
+async def _add_employees(
+    db_session: AsyncSession, org_id: uuid.UUID, count: int, email_prefix: str
+) -> None:
+    """Сотрудники для лимитов без входа в систему — без bcrypt на каждого."""
+    for i in range(count):
+        user = User(
+            id=uuid.uuid4(),
+            email=f"{email_prefix}-{i}@example.com",
+            password_hash="not-used",
+            name=f"Emp {i}",
+            is_verified=True,
+        )
+        db_session.add(user)
+        db_session.add(
+            OrganizationMember(organization_id=org_id, user_id=user.id, role=MemberRole.employee)
+        )
+    await db_session.commit()
+
+
+async def _add_locations(db_session: AsyncSession, org_id: uuid.UUID, count: int) -> None:
+    for i in range(count):
+        db_session.add(
+            WorkLocation(
+                organization_id=org_id,
+                name=f"Точка {i}",
+                latitude=55.0 + i * 0.01,
+                longitude=37.0,
+                radius_meters=100,
+            )
+        )
+    await db_session.commit()
+
+
+async def _paid_org(
+    db_session: AsyncSession, owner_email: str, org_name: str, plan_code: str
+) -> tuple[User, Organization]:
+    owner = await _make_user(db_session, owner_email, "Owner")
+    org = await _make_org(db_session, owner.id, org_name)
+    await _make_subscription(
+        db_session,
+        org.id,
+        plan_code=plan_code,
+        status="active",
+        current_period_start=datetime.now(UTC),
+        current_period_end=datetime.now(UTC) + timedelta(days=30),
+    )
+    return owner, org
+
+
 def _data(resp: Any) -> Any:
     return resp.json()["data"]
 
 
 def _err(resp: Any) -> str:
     return resp.json()["error"]["code"]
+
+
+def _message(resp: Any) -> str:
+    return resp.json()["error"]["message"]
 
 
 # --- 1. Эффективный статус: границы (чистая функция, без БД) -------------------
@@ -196,19 +249,25 @@ class TestPlanFeatureMatchesPlansColumns:
         self, db_session: AsyncSession
     ):
         plans = list((await db_session.execute(select(Plan))).scalars().all())
-        assert len(plans) >= 2, "standard/premium должны быть засеяны"
+        assert len(plans) >= 3, "start/standard/premium должны быть засеяны"
         for feature in PlanFeature:
             column_name = entitlements.FEATURE_COLUMNS[feature]
             for plan in plans:
                 assert hasattr(plan, column_name), f"{plan.code} без колонки {column_name}"
                 assert isinstance(getattr(plan, column_name), bool)
 
-    async def test_standard_lacks_premium_features_premium_has_all(self, db_session: AsyncSession):
+    async def test_plan_features_and_limits(self, db_session: AsyncSession):
+        """tariff_start: Старт без фич, у Стандарта штрафы, у Премиума всё."""
+        start = await db_session.get(Plan, "start")
         standard = await db_session.get(Plan, "standard")
         premium = await db_session.get(Plan, "premium")
+        assert start is not None
         assert standard is not None
         assert premium is not None
-        assert standard.feature_fines is False
+        assert (start.price_minor, start.max_employees, start.max_locations) == (250_000, 5, 1)
+        assert start.feature_fines is False
+        assert start.feature_test_import is False
+        assert standard.feature_fines is True
         assert standard.feature_test_import is False
         assert premium.feature_fines is True
         assert premium.feature_test_import is True
@@ -245,6 +304,10 @@ class TestPlanLimitReached:
         )
         assert resp.status_code == 402, resp.text
         assert _err(resp) == "PLAN_LIMIT_REACHED"
+        assert (
+            _message(resp)
+            == "В тарифе Стандарт лимит — 15 сотрудников. Больше — на тарифе Премиум"
+        )
 
     async def test_member_creation_ok_below_standard_limit(
         self, client: AsyncClient, db_session: AsyncSession
@@ -328,6 +391,98 @@ class TestPlanLimitReached:
         )
         assert resp.status_code == 402, resp.text
         assert _err(resp) == "PLAN_LIMIT_REACHED"
+        assert (
+            _message(resp)
+            == "В тарифе Стандарт лимит — 3 рабочие точки. Больше — на тарифе Премиум"
+        )
+
+
+class TestStartPlanLimits:
+    """tariff_start: Старт — 5 сотрудников и 1 точка; текст 402 называет самый
+    дешёвый активный тариф, где лимит больше текущего использования."""
+
+    async def test_fifth_employee_ok_sixth_blocked(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        _owner, org = await _paid_org(db_session, "start-lim1@example.com", "StartLim1", "start")
+        await _add_employees(db_session, org.id, 4, "start-lim1-emp")
+        headers = await _login(client, "start-lim1@example.com")
+
+        fifth = await client.post(
+            f"/api/v1/organizations/{org.id}/members",
+            headers=headers,
+            json={"name": "Fifth", "login": "start-fifth"},
+        )
+        assert fifth.status_code == 201, fifth.text
+
+        sixth = await client.post(
+            f"/api/v1/organizations/{org.id}/members",
+            headers=headers,
+            json={"name": "Sixth", "login": "start-sixth"},
+        )
+        assert sixth.status_code == 402, sixth.text
+        assert _err(sixth) == "PLAN_LIMIT_REACHED"
+        assert (
+            _message(sixth) == "В тарифе Старт лимит — 5 сотрудников. Больше — на тарифе Стандарт"
+        )
+
+    async def test_join_by_invite_blocked_at_start_limit(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        _owner, org = await _paid_org(db_session, "start-lim2@example.com", "StartLim2", "start")
+        await _add_employees(db_session, org.id, 5, "start-lim2-emp")
+        await _make_user(db_session, "start-lim2-joiner@example.com", "Joiner")
+        headers = await _login(client, "start-lim2-joiner@example.com")
+
+        resp = await client.post(f"/api/v1/organizations/join/{org.invite_code}", headers=headers)
+        assert resp.status_code == 402, resp.text
+        assert _err(resp) == "PLAN_LIMIT_REACHED"
+
+    async def test_second_location_blocked(self, client: AsyncClient, db_session: AsyncSession):
+        _owner, org = await _paid_org(db_session, "start-lim3@example.com", "StartLim3", "start")
+        await _add_locations(db_session, org.id, 1)
+        headers = await _login(client, "start-lim3@example.com")
+
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/locations",
+            headers=headers,
+            json={"name": "2-я точка", "latitude": 55.5, "longitude": 37.5},
+        )
+        assert resp.status_code == 402, resp.text
+        assert _err(resp) == "PLAN_LIMIT_REACHED"
+        assert (
+            _message(resp) == "В тарифе Старт лимит — 1 рабочая точка. Больше — на тарифе Стандарт"
+        )
+
+    async def test_first_location_allowed(self, client: AsyncClient, db_session: AsyncSession):
+        _owner, org = await _paid_org(db_session, "start-lim4@example.com", "StartLim4", "start")
+        headers = await _login(client, "start-lim4@example.com")
+
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/locations",
+            headers=headers,
+            json={"name": "Единственная", "latitude": 55.5, "longitude": 37.5},
+        )
+        assert resp.status_code == 201, resp.text
+
+    async def test_hint_skips_plan_whose_limit_is_not_above_usage(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        """После даунгрейда на Старт осталось 15 сотрудников (grandfathering):
+        у Стандарта лимит 15 — не больше текущих 15, подсказка ведёт на Премиум."""
+        _owner, org = await _paid_org(db_session, "start-lim5@example.com", "StartLim5", "start")
+        await _add_employees(db_session, org.id, 15, "start-lim5-emp")
+        headers = await _login(client, "start-lim5@example.com")
+
+        resp = await client.post(
+            f"/api/v1/organizations/{org.id}/members",
+            headers=headers,
+            json={"name": "Overflow", "login": "start-lim5-overflow"},
+        )
+        assert resp.status_code == 402, resp.text
+        assert _message(resp) == (
+            "В тарифе Старт лимит — 5 сотрудников. Больше — на тарифе Премиум"
+        )
 
 
 # --- Grandfathering при даунгрейде ------------------------------------------------
@@ -536,25 +691,15 @@ class TestReadOnly:
         assert resp.status_code == 200, resp.text
 
 
-# --- Штрафы: фича Стандарта закрыта, GET/DELETE остаются --------------------------
+# --- Штрафы: на Старте закрыты, GET/DELETE остаются; на Стандарте открыты -------
 class TestPenaltiesFeatureGating:
-    async def _standard_org(self, db_session: AsyncSession, owner_email: str, org_name: str):
-        owner = await _make_user(db_session, owner_email, "Owner")
-        org = await _make_org(db_session, owner.id, org_name)
-        await _make_subscription(
-            db_session,
-            org.id,
-            plan_code="standard",
-            status="active",
-            current_period_start=datetime.now(UTC),
-            current_period_end=datetime.now(UTC) + timedelta(days=30),
-        )
-        return owner, org
+    async def _start_org(self, db_session: AsyncSession, owner_email: str, org_name: str):
+        return await _paid_org(db_session, owner_email, org_name, "start")
 
-    async def test_create_penalty_template_blocked_on_standard(
+    async def test_create_penalty_template_blocked_on_start(
         self, client: AsyncClient, db_session: AsyncSession
     ):
-        owner, org = await self._standard_org(db_session, "pen-owner1@example.com", "PenOrg1")
+        owner, org = await self._start_org(db_session, "pen-owner1@example.com", "PenOrg1")
         headers = await _login(client, "pen-owner1@example.com")
         resp = await client.post(
             f"/api/v1/organizations/{org.id}/penalty-templates",
@@ -563,12 +708,41 @@ class TestPenaltiesFeatureGating:
         )
         assert resp.status_code == 402
         assert _err(resp) == "PLAN_FEATURE_UNAVAILABLE"
+        assert _message(resp) == "Штрафы доступны на тарифах Стандарт и Премиум"
         del owner
 
-    async def test_create_penalty_blocked_on_standard(
+    async def test_penalties_available_on_standard(
         self, client: AsyncClient, db_session: AsyncSession
     ):
-        _owner, org = await self._standard_org(db_session, "pen-owner2@example.com", "PenOrg2")
+        """tariff_start: штрафы переехали в Стандарт — шаблон и штраф создаются."""
+        _owner, org = await _paid_org(db_session, "pen-owner5@example.com", "PenOrg5", "standard")
+        emp = await _make_user(db_session, "pen-emp5@example.com", "Employee")
+        member = await _add_member(db_session, org.id, emp.id)
+        headers = await _login(client, "pen-owner5@example.com")
+
+        template_resp = await client.post(
+            f"/api/v1/organizations/{org.id}/penalty-templates",
+            headers=headers,
+            json={"reason": "Опоздание", "amount_minor": 50000},
+        )
+        assert template_resp.status_code == 201, template_resp.text
+
+        penalty_resp = await client.post(
+            f"/api/v1/organizations/{org.id}/penalties",
+            headers=headers,
+            json={
+                "member_id": str(member.id),
+                "reason": "Опоздание",
+                "amount_minor": 30000,
+                "occurred_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        assert penalty_resp.status_code == 201, penalty_resp.text
+
+    async def test_create_penalty_blocked_on_start(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        _owner, org = await self._start_org(db_session, "pen-owner2@example.com", "PenOrg2")
         emp = await _make_user(db_session, "pen-emp2@example.com", "Employee")
         member = await _add_member(db_session, org.id, emp.id)
 
@@ -586,14 +760,14 @@ class TestPenaltiesFeatureGating:
         assert resp.status_code == 402
         assert _err(resp) == "PLAN_FEATURE_UNAVAILABLE"
 
-    async def test_get_and_delete_penalty_available_on_standard(
+    async def test_get_and_delete_penalty_available_on_start(
         self, client: AsyncClient, db_session: AsyncSession
     ):
-        owner, org = await self._standard_org(db_session, "pen-owner3@example.com", "PenOrg3")
+        owner, org = await self._start_org(db_session, "pen-owner3@example.com", "PenOrg3")
         emp = await _make_user(db_session, "pen-emp3@example.com", "Employee")
         member = await _add_member(db_session, org.id, emp.id)
 
-        # Штраф был выписан ещё на Премиуме (снимок), сейчас организация — Стандарт.
+        # Штраф был выписан ещё на Премиуме (снимок), сейчас организация — Старт.
         penalty = Penalty(
             organization_id=org.id,
             member_id=member.id,
@@ -626,10 +800,10 @@ class TestPenaltiesFeatureGating:
         assert delete_resp.status_code == 200, delete_resp.text
         assert _data(delete_resp)["deleted"] is True
 
-    async def test_delete_penalty_template_available_on_standard(
+    async def test_delete_penalty_template_available_on_start(
         self, client: AsyncClient, db_session: AsyncSession
     ):
-        _owner, org = await self._standard_org(db_session, "pen-owner4@example.com", "PenOrg4")
+        _owner, org = await self._start_org(db_session, "pen-owner4@example.com", "PenOrg4")
         template = OrganizationPenaltyTemplate(
             organization_id=org.id, reason="Опоздание", amount_minor=50000
         )
@@ -641,6 +815,34 @@ class TestPenaltiesFeatureGating:
             f"/api/v1/organizations/{org.id}/penalty-templates/{template.id}", headers=headers
         )
         assert resp.status_code == 200, resp.text
+
+
+class TestFeatureUnavailableMessage:
+    """Текст `PLAN_FEATURE_UNAVAILABLE` — активные тарифы с фичей по
+    возрастанию цены, без зашитого «Премиум» (tariff_start)."""
+
+    async def test_test_import_on_standard_names_only_premium(self, db_session: AsyncSession):
+        _owner, org = await _paid_org(db_session, "feat-msg1@example.com", "FeatMsg1", "standard")
+        with pytest.raises(entitlements.SubscriptionError) as exc_info:
+            await entitlements.require_feature(db_session, org, PlanFeature.test_import)
+        assert exc_info.value.code == "PLAN_FEATURE_UNAVAILABLE"
+        assert exc_info.value.status_code == 402
+        assert exc_info.value.message == "Импорт теста из JSON доступен на тарифе Премиум"
+
+    async def test_inactive_plan_is_not_named(self, db_session: AsyncSession):
+        """Архивный тариф с фичей в тексте не называется."""
+        _owner, org = await _paid_org(db_session, "feat-msg2@example.com", "FeatMsg2", "start")
+        standard = await db_session.get(Plan, "standard")
+        assert standard is not None
+        standard.is_active = False
+        await db_session.commit()
+        try:
+            with pytest.raises(entitlements.SubscriptionError) as exc_info:
+                await entitlements.require_feature(db_session, org, PlanFeature.fines)
+            assert exc_info.value.message == "Штрафы доступны на тарифе Премиум"
+        finally:
+            standard.is_active = True
+            await db_session.commit()
 
 
 # --- Идемпотентность уведомлений celery-задачи ------------------------------------

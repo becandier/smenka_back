@@ -12,7 +12,7 @@ owner`/`ensure_member` из `services/common.py`) уже живут в серв�
 не как `Depends()` в роутерах. Обязательный порядок проверок ADR-004 —
 `401 → 403 (роль) → 402 (подписка) → 402 (лимит/фича)` — критичен для
 безопасности: сотруднику без доступа нельзя сообщать, что «эта функция
-доступна на Премиуме» (см. `backend.md`, «Порядок проверок фиксирован»).
+доступна на тарифе Стандарт» (см. `backend.md`, «Порядок проверок фиксирован»).
 Если бы эти три проверки были обычными `Depends()` в сигнатуре эндпоинта,
 FastAPI резолвил бы их ДО тела хендлера — то есть ДО ролевой проверки внутри
 сервиса, и порядок 403→402 ломался бы (утечка факта неактивной подписки
@@ -45,6 +45,9 @@ from src.app.models.work_location import WorkLocation
 from src.app.services.common import is_super_admin
 
 GRACE_DAYS = 7
+# Только тариф триала и новой организации. Порядок тарифов («дороже/дешевле»)
+# определяется данными (`plans.price_minor`, при равенстве `sort_order`), а не
+# кодами — см. `list_active_plans_by_price` (tariff_start).
 PREMIUM_PLAN_CODE = "premium"
 EXPIRING_SOON_DAYS = 7
 
@@ -78,9 +81,17 @@ FEATURE_COLUMNS: dict[PlanFeature, str] = {
     PlanFeature.test_import: "feature_test_import",
 }
 
-_FEATURE_LABELS: dict[PlanFeature, str] = {
-    PlanFeature.fines: "Штрафы",
-    PlanFeature.test_import: "Импорт теста из JSON",
+
+@dataclass(frozen=True, slots=True)
+class _FeatureLabel:
+    name: str
+    available: str  # «доступны»/«доступен» — согласование с названием фичи
+    unavailable: str
+
+
+_FEATURE_LABELS: dict[PlanFeature, _FeatureLabel] = {
+    PlanFeature.fines: _FeatureLabel("Штрафы", "доступны", "недоступны"),
+    PlanFeature.test_import: _FeatureLabel("Импорт теста из JSON", "доступен", "недоступен"),
 }
 
 
@@ -89,10 +100,27 @@ class LimitKind(enum.StrEnum):
     locations = "locations"
 
 
-_LIMIT_LABELS: dict[LimitKind, str] = {
-    LimitKind.employees: "сотрудников",
-    LimitKind.locations: "рабочих точек",
+# Формы для 1 / 2–4 / 5+ (как «1 рабочая точка», «3 рабочие точки», «15 сотрудников»).
+_LIMIT_FORMS: dict[LimitKind, tuple[str, str, str]] = {
+    LimitKind.employees: ("сотрудник", "сотрудника", "сотрудников"),
+    LimitKind.locations: ("рабочая точка", "рабочие точки", "рабочих точек"),
 }
+
+
+def _plural(n: int, forms: tuple[str, str, str]) -> str:
+    one, few, many = forms
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def _join_names(names: list[str]) -> str:
+    """«Премиум» / «Стандарт и Премиум» / «Старт, Стандарт и Премиум»."""
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} и {names[-1]}"
 
 
 class SubscriptionError(Exception):
@@ -205,8 +233,21 @@ async def get_active_plan(session: AsyncSession, plan_code: str) -> Plan:
 
 
 async def list_active_plans(session: AsyncSession) -> list[Plan]:
+    """Витрина (`GET /plans`, продление в `billing/options`) — по `sort_order`."""
     result = await session.execute(
         select(Plan).where(Plan.is_active.is_(True)).order_by(Plan.sort_order)
+    )
+    return list(result.scalars().all())
+
+
+async def list_active_plans_by_price(session: AsyncSession) -> list[Plan]:
+    """Активные тарифы от дешёвого к дорогому: `price_minor`, при равенстве
+    `sort_order`. Единственный источник порядка для апгрейда и текстов 402 —
+    никаких пар кодов «standard → premium» в коде (tariff_start)."""
+    result = await session.execute(
+        select(Plan)
+        .where(Plan.is_active.is_(True))
+        .order_by(Plan.price_minor, Plan.sort_order, Plan.code)
     )
     return list(result.scalars().all())
 
@@ -318,12 +359,24 @@ async def require_feature(
         return
     status = compute_effective_status(sub)
     plan = await get_effective_plan(session, sub, status)
-    if not getattr(plan, FEATURE_COLUMNS[feature]):
+    column = FEATURE_COLUMNS[feature]
+    if not getattr(plan, column):
+        with_feature = [
+            p.name for p in await list_active_plans_by_price(session) if getattr(p, column)
+        ]
         raise SubscriptionError(
-            "PLAN_FEATURE_UNAVAILABLE",
-            f"{_FEATURE_LABELS[feature]} доступны на тарифе Премиум",
-            402,
+            "PLAN_FEATURE_UNAVAILABLE", _feature_unavailable_message(feature, with_feature), 402
         )
+
+
+def _feature_unavailable_message(feature: PlanFeature, plan_names: list[str]) -> str:
+    """«Штрафы доступны на тарифах Стандарт и Премиум» — активные тарифы с фичей
+    по возрастанию цены; без таких тарифов — «… недоступны на текущем тарифе»."""
+    label = _FEATURE_LABELS[feature]
+    if not plan_names:
+        return f"{label.name} {label.unavailable} на текущем тарифе"
+    noun = "тарифе" if len(plan_names) == 1 else "тарифах"
+    return f"{label.name} {label.available} на {noun} {_join_names(plan_names)}"
 
 
 async def require_capacity(
@@ -332,9 +385,10 @@ async def require_capacity(
     kind: LimitKind,
 ) -> None:
     """402 `PLAN_LIMIT_REACHED`, если `usage >= limit` эффективного плана.
-    `limit is None` — без лимита (Премиум). Роль уже должна быть проверена
-    вызывающим кодом (см. docstring модуля). Организация без подписки —
-    fail-open (см. `require_active_subscription`)."""
+    `limit is None` — без лимита. Текст называет самый дешёвый активный тариф,
+    где лимит больше текущего использования или его нет. Роль уже должна быть
+    проверена вызывающим кодом (см. docstring модуля). Организация без
+    подписки — fail-open (см. `require_active_subscription`)."""
     sub = await _get_subscription_or_none(session, org.id)
     if sub is None:
         return
@@ -345,11 +399,18 @@ async def require_capacity(
         return
     usage = await _usage_for(session, org.id, kind)
     if usage >= limit:
-        raise SubscriptionError(
-            "PLAN_LIMIT_REACHED",
-            f"В тарифе {plan.name} доступно {limit} {_LIMIT_LABELS[kind]}",
-            402,
+        roomier = next(
+            (
+                p
+                for p in await list_active_plans_by_price(session)
+                if (p_limit := _limit_for(p, kind)) is None or p_limit > usage
+            ),
+            None,
         )
+        message = f"В тарифе {plan.name} лимит — {limit} {_plural(limit, _LIMIT_FORMS[kind])}"
+        if roomier is not None:
+            message += f". Больше — на тарифе {roomier.name}"
+        raise SubscriptionError("PLAN_LIMIT_REACHED", message, 402)
 
 
 # --- Календарная арифметика периодов -------------------------------------------
