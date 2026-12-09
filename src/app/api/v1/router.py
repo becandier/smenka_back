@@ -25,6 +25,7 @@ from src.app.api.v1.overtime import router as overtime_router
 from src.app.api.v1.payroll import router as payroll_router
 from src.app.api.v1.penalties import router as penalties_router
 from src.app.api.v1.plans import router as plans_router
+from src.app.api.v1.push import router as push_router
 from src.app.api.v1.shifts import router as shifts_router
 from src.app.api.v1.subscriptions import router as subscription_router
 from src.app.api.v1.users import router as users_router
@@ -55,6 +56,7 @@ router.include_router(overtime_router)
 router.include_router(files_router)
 router.include_router(knowledge_router)
 router.include_router(notifications_router)
+router.include_router(push_router)
 router.include_router(employee_tests_router)
 router.include_router(my_tests_router)
 router.include_router(admin_router)

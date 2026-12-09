@@ -3,7 +3,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -31,12 +31,29 @@ class NotificationType(enum.StrEnum):
     checklist_incomplete = "checklist_incomplete"  # руководителям: смена закрыта
 
 
+class NotificationPushStatus(enum.StrEnum):
+    """Отметка отправки push (`web_push`).
+
+    `pending` — ждёт обработки Beat-задачей `dispatch_push_notifications`;
+    `sent` — сообщения переданы в FCM (по одному на устройство получателя);
+    `skipped` — push не отправлялся: выключен, уведомление устарело, нет устройств
+    или сбой подготовки. `NULL` — уведомления, созданные до фичи: не пушатся никогда.
+    """
+
+    pending = "pending"
+    sent = "sent"
+    skipped = "skipped"
+
+
 class Notification(Base):
-    """Внутриапповое уведомление пользователя (pull-модель, без OS-push).
+    """Уведомление пользователя: лента (pull) и push через FCM (`web_push`).
 
     Получатель — `User`, а не `OrganizationMember`: работает и для сотрудника
     в организации, и для персонального режима. `organization_id` — контекст
     события (null для платформенных/персональных уведомлений).
+
+    Push не завязан на код создания: новая строка получает `push_status='pending'`
+    по умолчанию колонки, а Beat-задача видит только закоммиченные строки.
     """
 
     __tablename__ = "notifications"
@@ -45,6 +62,12 @@ class Notification(Base):
         Index("ix_notifications_user_created", "user_id", text("created_at DESC")),
         # Счётчик непрочитанных / фильтр unread=true.
         Index("ix_notifications_user_unread", "user_id", "is_read"),
+        # Выборка push-задачи: только ожидающие отправки, старые первыми.
+        Index(
+            "ix_notifications_push_pending",
+            "created_at",
+            postgresql_where=text("push_status = 'pending'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -70,4 +93,14 @@ class Notification(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),
+    )
+    # web_push: наружу (GET /notifications) не отдаются.
+    push_status: Mapped[NotificationPushStatus | None] = mapped_column(
+        Enum(NotificationPushStatus, name="notification_push_status"),
+        nullable=True,
+        default=NotificationPushStatus.pending,
+        server_default=NotificationPushStatus.pending.value,
+    )
+    push_processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

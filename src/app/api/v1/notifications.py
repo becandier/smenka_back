@@ -73,6 +73,23 @@ async def unread_count(
     return ApiResponse.success(UnreadCountResponse(count=count).model_dump())
 
 
+@router.get(
+    "/{notification_id}",
+    summary="Одно уведомление",
+    description=(
+        "Своё уведомление в формате элемента ленты. Нужен клиенту, чтобы открыть "
+        "уведомление по нажатию на push. Чужое или несуществующее — 404 NOTIFICATION_NOT_FOUND."
+    ),
+)
+async def get_notification(
+    notification_id: uuid.UUID,
+    user: CurrentUserDep,
+    session: SessionDep,
+) -> ApiResponse:
+    notification = await notification_service.get_notification(session, user.id, notification_id)
+    return ApiResponse.success(_notification_to_response(notification).model_dump(mode="json"))
+
+
 @router.post(
     "/{notification_id}/read",
     summary="Пометить прочитанным",

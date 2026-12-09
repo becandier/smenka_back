@@ -6,6 +6,26 @@
 
 ---
 
+## Фича — Push через FCM для всех уведомлений ленты (`web_push`) `[~]`
+ТЗ: `../../docs/tasks/web_push/backend.md`  STATUS: `../../docs/tasks/web_push/STATUS.md`  ADR: `docs/decisions/005-web-push-delivery.md`
+- [x] Таблица `push_devices` (уникальность по `md5(token)`), enum-типы, `notifications.push_status`/`push_processed_at` (строки до фичи — `NULL`, новые — `pending`), частичный индекс pending; миграция `a7b8c9d0e1f2` (аддитивная, `lock_timeout 5s`, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым объектам без расхождений)
+- [x] `core/firebase.py`: `FIREBASE_CREDENTIALS_B64` → `firebase-admin` 7.8.0, без ключей push выключен (P4), warning при старте api и worker
+- [x] `services/push.py` + Beat `dispatch_push_notifications` (10 с): захват под `FOR UPDATE SKIP LOCKED` с коммитом до сети и одним разбором за раз, устаревшее > 6 ч → `skipped`, data-only сообщение с `TTL`/`Urgency`, `tag`, урезание `payload` до 4 КБ, ответы FCM (временные ошибки устройство не удаляют), сбой `send_each` целиком → обратно в `pending`, повтор `retry_push_delivery`, очистка устройств без регистрации 60 дней (P1–P8)
+- [x] API: `GET /push/config`, `POST /push/devices` (upsert, перенос, лимит 10), `DELETE /push/devices/{id}` (`404 PUSH_DEVICE_NOT_FOUND`), `GET /notifications/{id}`, `push_token` в `POST /auth/logout`
+- [x] Тесты `tests/test_push_api.py`, `tests/test_push_dispatch.py` (FCM мокается на `messaging.send_each`, БД реальная)
+- [x] `docs/openapi.json` — пути `/push/*`, `LogoutRequest` и новые компоненты — точечно; `.env.prod.example`, `../docs/ERROR_FORMAT.md`
+- [x] Правки по независимому ревью (2026-12-09):
+  - сетевая ошибка без HTTP-ответа по любому сообщению — сбой всей пачки, Celery-повтор только на HTTP 429/500/503 и под той же advisory-блокировкой;
+  - возврат в `pending` с отметкой времени и паузой 1–5 мин, лог `error` → `warning` → `info` по серии;
+  - OAuth-токен обновляется до пачки;
+  - владелец устройства перепроверяется перед отправкой;
+  - `hide_parameters=True` у обоих SQL-движков.
+- [x] Правки по повторному ревью (2026-12-09):
+  - возврат в `pending` — только когда соединение с FCM не установлено (таймаут чтения, обрыв, 200 без JSON — ограниченный повтор), и только моложе 30 мин; тест на настоящем `send_each` с подменённым транспортом;
+  - срок `deadline` у Celery-повтора и `info`-лог переноса;
+  - рекурсивный `EventScrubber` в Sentry.
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
 ## Фича — Уведомления по чек-листам (`checklist_notifications`) `[~]`
 ТЗ: `../../docs/tasks/checklist_notifications/backend.md`  STATUS: `../../docs/tasks/checklist_notifications/STATUS.md`
 - [x] Таблицы `checklist_notification_rules` (CHECK 1–1440, UNIQUE deferrable) и `checklist_notification_jobs` (частичный индекс pending по `due_at`, частичный UNIQUE instance+rule), enum-типы, `organization_settings.checklist_incomplete_notify`; миграция `e1f2a3b4c5d6` (аддитивная, обратима; upgrade → downgrade → upgrade прогнан на PostgreSQL 16, `alembic check` по новым таблицам без расхождений)

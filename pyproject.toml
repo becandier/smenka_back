@@ -23,6 +23,7 @@ dependencies = [
     "aioboto3>=13.0.0",
     "filetype>=1.2.0",
     "openpyxl>=3.1.0",
+    "firebase-admin>=7.8.0",
 ]
 
 [project.optional-dependencies]
@@ -107,6 +108,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+# web_push: firebase-admin 7.8 пометил `Message.token` устаревшим в пользу `fid`;
+# адресация по registration token сохраняется (FID вне scope, см. services/push.py).
+filterwarnings = ["ignore:Message.token is deprecated:DeprecationWarning"]
 markers = [
     "db_real_commit: тест гоняет Celery-таску через отдельное синхронное подключение к БД (get_sync_session -> sync_test_session_factory) и требует, чтобы db_session коммитил по-настоящему (SAVEPOINT-изоляция для него не подходит — см. tests/conftest.py::db_session).",
 ]
@@ -129,6 +133,7 @@ module = [
     "botocore.*",
     "filetype.*",
     "openpyxl.*",
+    "firebase_admin.*",
 ]
 ignore_missing_imports = true
 

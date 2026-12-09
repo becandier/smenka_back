@@ -92,6 +92,13 @@ class RefreshRequest(BaseModel):
 
 class LogoutRequest(BaseModel):
     refresh_token: str = Field(description="Refresh-токен для отзыва")
+    push_token: str | None = Field(
+        default=None,
+        description=(
+            "FCM-токен этого браузера (web_push): устройство с ним удаляется, если "
+            "принадлежит пользователю refresh-токена. Чужой или неизвестный — тихо"
+        ),
+    )
 
 
 class MessageResponse(BaseModel):

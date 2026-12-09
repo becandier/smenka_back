@@ -101,6 +101,25 @@ def _wide_open_window(*, margin_minutes: int = 180) -> tuple[str, str]:
     return _relative_window(timedelta(minutes=-margin_minutes), timedelta(minutes=margin_minutes))
 
 
+def _freeze_now(monkeypatch: pytest.MonkeyPatch, frozen: datetime) -> None:
+    """Зафиксировать «сейчас» для расчёта графиков: `my-schedules`
+    (`services/work_schedule`) и старт смены (`services/shift` передаёт своё `now`
+    в расчёт окна). Для тестов, где важен день недели: относительные окна вокруг
+    реального момента после полуночи МСК становятся ночными и начинаются вчера."""
+    import src.app.services.shift as shift_module
+    import src.app.services.work_schedule as ws_module
+
+    real_datetime = ws_module.datetime
+
+    class FrozenDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen.astimezone(tz) if tz is not None else frozen
+
+    monkeypatch.setattr(ws_module, "datetime", FrozenDateTime)
+    monkeypatch.setattr(shift_module, "datetime", FrozenDateTime)
+
+
 def _closed_window(*, offset_hours: int = 10, duration_minutes: int = 20) -> tuple[str, str]:
     """График, гарантированно НЕ действующий в момент вызова — окно смещено на
     `offset_hours` от текущего времени, вне зависимости от того, когда реально
@@ -1917,26 +1936,38 @@ class TestWeeklyScheduleRulesAPI:
         assert missing.status_code == 404
 
     async def test_disabled_schedule_is_hidden_and_explicit_start_rejected(
-        self, client: AsyncClient, super_admin_headers, db_session: AsyncSession
+        self,
+        client: AsyncClient,
+        super_admin_headers,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
     ):
+        """Сегодня выключено правилом — график скрыт, явный старт по нему отклонён.
+
+        «Сейчас» зафиксировано на среду 12:00 МСК, окно 09:00–18:00 не пересекает
+        полночь. Раньше тест брал окно ±3 ч от реального момента и день недели по
+        реальной дате: после полуночи МСК окно становилось ночным и начиналось
+        вчера, а ночное окно применяет правило дня своего начала (см.
+        `test_my_schedules_saturday_override_and_overnight_start_weekday`), — вчера
+        включено, и график законно оставался доступен."""
         ctx = await _setup_member_org(
             client, db_session, super_admin_headers, email="weekly-disabled@example.com"
         )
         schedule = await _create_schedule(
-            client,
-            super_admin_headers,
-            ctx["org_id"],
-            **dict(zip(("start_time", "end_time"), _wide_open_window(), strict=True)),
+            client, super_admin_headers, ctx["org_id"], start_time="09:00", end_time="18:00"
         )
-        weekday = datetime.now(UTC).astimezone(ZoneInfo("Europe/Moscow")).isoweekday()
+        wednesday_noon_msk = datetime(2026, 9, 9, 9, 0, tzinfo=UTC)
+        assert wednesday_noon_msk.astimezone(ZoneInfo("Europe/Moscow")).isoweekday() == 3
         path = (
             f"/api/v1/organizations/{ctx['org_id']}/work-schedules/{schedule['id']}/weekly-rules"
         )
-        await client.put(
+        disabled = await client.put(
             path,
             headers=super_admin_headers,
-            json={"rules": [{"weekday": weekday, "is_enabled": False}]},
+            json={"rules": [{"weekday": 3, "is_enabled": False}]},
         )
+        assert disabled.status_code == 200, disabled.text
+        _freeze_now(monkeypatch, wednesday_noon_msk)
         schedules = await client.get(
             f"/api/v1/organizations/{ctx['org_id']}/my-schedules", headers=ctx["member_headers"]
         )
@@ -1975,17 +2006,7 @@ class TestWeeklyScheduleRulesAPI:
                 ]
             },
         )
-        import src.app.services.work_schedule as ws_module
-
-        real_datetime = ws_module.datetime
-
-        class FrozenDateTime(real_datetime):
-            @classmethod
-            def now(cls, tz=None):
-                value = real_datetime(2026, 9, 5, 23, 0, tzinfo=UTC)
-                return value.astimezone(tz) if tz is not None else value
-
-        monkeypatch.setattr(ws_module, "datetime", FrozenDateTime)
+        _freeze_now(monkeypatch, datetime(2026, 9, 5, 23, 0, tzinfo=UTC))
         response = await client.get(
             f"/api/v1/organizations/{ctx['org_id']}/my-schedules", headers=ctx["member_headers"]
         )

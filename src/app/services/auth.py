@@ -17,6 +17,7 @@ from src.app.core.security import (
 )
 from src.app.models.user import RefreshToken, User, VerificationCode
 from src.app.services import lockout
+from src.app.services import push_device as push_device_service
 
 logger = get_logger(__name__)
 settings = get_settings()
@@ -281,18 +282,23 @@ async def refresh_tokens(
     return new_access, new_refresh
 
 
-async def logout(session: AsyncSession, refresh_token: str) -> None:
-    """Revoke a refresh token."""
-    result = await session.execute(
-        select(RefreshToken).where(
-            RefreshToken.token == refresh_token,
-            RefreshToken.revoked.is_(False),
-        )
-    )
+async def logout(
+    session: AsyncSession, refresh_token: str, *, push_token: str | None = None
+) -> None:
+    """Revoke a refresh token.
+
+    `push_token` (web_push): удалить push-устройство с этим токеном, если оно
+    принадлежит пользователю refresh-токена. Пользователь определяется и по уже
+    отозванному токену: повторный выход (или выход после сбоя сети) всё равно должен
+    остановить push на этом браузере. Чужой или неизвестный токен — тихо."""
+    result = await session.execute(select(RefreshToken).where(RefreshToken.token == refresh_token))
     db_token = result.scalar_one_or_none()
     if db_token is not None:
-        db_token.revoked = True
-        await session.flush()
+        if not db_token.revoked:
+            db_token.revoked = True
+            await session.flush()
+        if push_token:
+            await push_device_service.delete_device_by_token(session, db_token.user_id, push_token)
     logger.info("user_logged_out")
 
 

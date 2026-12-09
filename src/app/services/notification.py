@@ -1,4 +1,4 @@
-"""Платформенный центр уведомлений (pull-модель, без OS/web-push).
+"""Платформенный центр уведомлений (лента; push через FCM — `services/push.py`).
 
 Публичного эндпоинта создания нет — уведомления создаёт только сервисный слой
 (`create_notification`/`bulk_create_notifications`), вызываемый производителем
@@ -131,12 +131,13 @@ async def count_unread(session: AsyncSession, user_id: uuid.UUID) -> int:
     return result.scalar_one()
 
 
-async def mark_read(
+async def get_notification(
     session: AsyncSession,
     user_id: uuid.UUID,
     notification_id: uuid.UUID,
 ) -> Notification:
-    """Идемпотентно: повторный вызов на уже прочитанном — no-op, не двигает read_at."""
+    """Своё уведомление. Чужое или несуществующее — 404 `NOTIFICATION_NOT_FOUND`
+    (существование чужого не раскрывается)."""
     result = await session.execute(
         select(Notification).where(
             Notification.id == notification_id,
@@ -146,6 +147,16 @@ async def mark_read(
     notification = result.scalar_one_or_none()
     if notification is None:
         raise NotificationError("NOTIFICATION_NOT_FOUND", "Уведомление не найдено", 404)
+    return notification
+
+
+async def mark_read(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    notification_id: uuid.UUID,
+) -> Notification:
+    """Идемпотентно: повторный вызов на уже прочитанном — no-op, не двигает read_at."""
+    notification = await get_notification(session, user_id, notification_id)
 
     if not notification.is_read:
         notification.is_read = True
