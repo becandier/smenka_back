@@ -1,9 +1,9 @@
 # src/app/api/deps.py
 from typing import Annotated
 
+import jwt
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.config import get_settings
@@ -30,7 +30,7 @@ async def get_current_user(
             raise HTTPException(status_code=401, detail="INVALID_TOKEN")
         if payload.get("type") == "refresh":
             raise HTTPException(status_code=401, detail="INVALID_TOKEN")
-    except JWTError:
+    except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="INVALID_TOKEN") from None
 
     user = await get_user_by_id(session, user_id)

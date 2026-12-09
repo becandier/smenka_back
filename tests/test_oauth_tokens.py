@@ -4,6 +4,10 @@
 вручную из тестовой RSA-пары.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -11,10 +15,11 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwk, jwt
+from jwt.algorithms import RSAAlgorithm
 
 from src.app.services import oauth_tokens
 from src.app.services.auth import AuthError
@@ -46,8 +51,10 @@ OTHER_PRIVATE_PEM, OTHER_PUBLIC_PEM = _generate_rsa_pem_pair()
 
 
 def _build_jwks(public_pem: str, kid: str) -> dict[str, Any]:
-    key_dict = jwk.construct(public_pem, algorithm="RS256").to_dict()
-    key_dict["kid"] = kid
+    """JWKS в виде, как у Google/Apple: RSA-ключ с `kid`, `alg`, `use`."""
+    public_key = serialization.load_pem_public_key(public_pem.encode())
+    key_dict = RSAAlgorithm.to_jwk(public_key, as_dict=True)  # type: ignore[arg-type]
+    key_dict.update({"kid": kid, "alg": "RS256", "use": "sig"})
     return {"keys": [key_dict]}
 
 
@@ -172,6 +179,77 @@ async def test_google_wrong_issuer_raises_invalid_token(
         await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
 
     assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+
+
+async def test_google_malformed_token_raises_invalid_token(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    fetch = mock_fetch_jwks(FAKE_JWKS)
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(
+            "not-a-jwt", expected_client_id="expected-client-id"
+        )
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+    fetch.assert_not_awaited()
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+async def test_google_hs256_token_signed_with_public_key_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Подмена алгоритма: HS256 с публичным ключом из JWKS как HMAC-секретом."""
+    mock_fetch_jwks(FAKE_JWKS)
+    claims = _base_claims()
+    claims["exp"] = int(claims["exp"].timestamp())
+    claims["iat"] = int(claims["iat"].timestamp())
+    header = {"alg": "HS256", "kid": KID, "typ": "JWT"}
+    signing_input = (
+        f"{_b64url(json.dumps(header).encode())}.{_b64url(json.dumps(claims).encode())}"
+    )
+    signature = hmac.new(PUBLIC_PEM.encode(), signing_input.encode(), hashlib.sha256).digest()
+    token = f"{signing_input}.{_b64url(signature)}"
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+
+
+async def test_google_non_rsa_jwk_raises_invalid_token(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Ключ из JWKS провайдера не строится как RSA — тот же INVALID_OAUTH_TOKEN, не 500."""
+    mock_fetch_jwks({"keys": [{"kty": "oct", "k": _b64url(b"secret"), "kid": KID}]})
+    token = _sign_token(_base_claims())
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+
+
+async def test_google_token_with_at_hash_accepted(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Изменение поведения при переходе на PyJWT: `at_hash` не сверяется.
+
+    python-jose отклонял id_token с `at_hash`, если не передан access_token (а мы
+    его не передаём: клиент присылает только id_token). Подпись, aud, exp и iss
+    проверяются как прежде."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_base_claims(at_hash="HK6E_P6Dh8Y93mRNtsDB1Q"))
+
+    claims = await oauth_tokens.verify_google_id_token(
+        token, expected_client_id="expected-client-id"
+    )
+
+    assert claims.sub == "provider-user-123"
 
 
 async def test_google_jwks_fetch_failure_raises_provider_unavailable(

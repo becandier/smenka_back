@@ -10,8 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from jose import jwt
-from jose.exceptions import JOSEError
+import jwt
 
 from src.app.services.auth import AuthError
 
@@ -106,21 +105,23 @@ async def _decode_id_token(
     """Общий хелпер: достать JWKS, найти ключ по kid, проверить подпись/aud/exp/iss."""
     try:
         unverified_header = jwt.get_unverified_header(id_token)
-    except JOSEError as exc:
+    except jwt.PyJWTError as exc:
         raise AuthError("INVALID_OAUTH_TOKEN", "Невалидный id-токен", 400) from exc
 
     jwk = await _get_jwk_for_kid(jwks_url, unverified_header.get("kid"))
 
+    # PyJWTError, а не InvalidTokenError: ключ строится из JWKS провайдера, и битый
+    # ключ (InvalidKeyError/PyJWKError) — тоже невалидный токен для клиента.
     try:
-        # exp проверяется jose автоматически при decode; iss проверяем сами
-        # ниже, т.к. у Google их два допустимых варианта.
+        # Алгоритм ключа фиксируется RS256 независимо от `alg` в JWK. exp и aud
+        # PyJWT проверяет сам; iss — ниже, т.к. у Google их два допустимых варианта.
         claims: dict[str, Any] = jwt.decode(
             id_token,
-            jwk,
+            jwt.PyJWK(jwk, algorithm="RS256"),
             algorithms=["RS256"],
             audience=expected_client_id,
         )
-    except JOSEError as exc:
+    except jwt.PyJWTError as exc:
         raise AuthError("INVALID_OAUTH_TOKEN", "Невалидный id-токен", 400) from exc
 
     if claims.get("iss") not in expected_issuers:

@@ -2,7 +2,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from jose import JWTError, jwt
+import jwt
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -255,10 +255,11 @@ async def refresh_tokens(
     """Rotate refresh token. Returns (new_access_token, new_refresh_token)."""
     try:
         payload = jwt.decode(refresh_token, settings.secret_key, algorithms=[ALGORITHM])
-        if payload.get("type") != "refresh":
-            raise AuthError("INVALID_TOKEN", "Невалидный refresh-токен", 401)
         user_id = payload.get("sub")
-    except JWTError as exc:
+        # PyJWT проверяет только тип присутствующего `sub`; отсутствие — наша проверка.
+        if payload.get("type") != "refresh" or not isinstance(user_id, str):
+            raise AuthError("INVALID_TOKEN", "Невалидный refresh-токен", 401)
+    except jwt.InvalidTokenError as exc:
         raise AuthError("INVALID_TOKEN", "Невалидный refresh-токен", 401) from exc
 
     # Check token exists in DB and is not revoked

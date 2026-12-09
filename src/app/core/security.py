@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from jose import jwt
+import jwt
 from passlib.context import CryptContext
 
 from src.app.core.config import get_settings
@@ -91,18 +91,13 @@ def generate_password(length: int = GENERATED_PASSWORD_LENGTH) -> str:
 
 def create_access_token(subject: str) -> str:
     expire = datetime.now(UTC) + timedelta(minutes=settings.access_token_expire_minutes)
-    return cast(
-        str, jwt.encode({"sub": subject, "exp": expire}, settings.secret_key, algorithm=ALGORITHM)
-    )
+    return jwt.encode({"sub": subject, "exp": expire}, settings.secret_key, algorithm=ALGORITHM)
 
 
 def create_refresh_token(subject: str) -> str:
     expire = datetime.now(UTC) + timedelta(days=settings.refresh_token_expire_days)
-    return cast(
-        str,
-        jwt.encode(
-            {"sub": subject, "exp": expire, "type": "refresh", "jti": str(uuid.uuid4())},
-            settings.secret_key,
-            algorithm=ALGORITHM,
-        ),
+    return jwt.encode(
+        {"sub": subject, "exp": expire, "type": "refresh", "jti": str(uuid.uuid4())},
+        settings.secret_key,
+        algorithm=ALGORITHM,
     )
