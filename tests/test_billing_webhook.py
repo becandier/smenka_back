@@ -817,6 +817,58 @@ class TestWebhookTariffStart:
         ]
         del owner
 
+    async def test_skipped_payment_is_not_applied_on_redelivery_after_period_end(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+        billing_log: MagicMock,
+    ):
+        """Пропуск окончательный: правило оплаченного периода зависит от времени,
+        и повторная доставка вебхука после конца периода (или после ручного
+        возврата) не должна применить отклонённый платёж."""
+        owner, org, sub = await _org_with_start_sub(db_session, "wh-skip-redeliver")
+        headers = await _login(client, "wh-skip-redeliver@example.com")
+        extend = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-skip-redeliver-ext",
+            {"kind": "extend", "plan_code": "start", "months": 1},
+        )
+        upgrade = await _checkout(
+            client,
+            org,
+            headers,
+            monkeypatch,
+            "provider-wh-skip-redeliver-up",
+            _UPGRADE_TO_STANDARD,
+        )
+        await _pay(client, org, monkeypatch, upgrade)
+        await _pay(client, org, monkeypatch, extend)
+        assert _not_applied(billing_log) == [
+            ("billing_extend_not_applied", "plan_changed_during_paid_period")
+        ]
+
+        await db_session.refresh(sub)
+        ended_at = datetime.now(UTC) - timedelta(days=1)
+        sub.current_period_end = ended_at
+        await db_session.commit()
+
+        await _pay(client, org, monkeypatch, extend)
+
+        await db_session.refresh(sub)
+        assert sub.plan_code == "standard"
+        assert sub.current_period_end == ended_at
+        extend_payment = await _payment(db_session, extend)
+        assert extend_payment.status == PaymentStatus.succeeded.value
+        assert extend_payment.applied_at is None
+        assert len(await _paid_online_events(db_session, org.id)) == 1
+        assert len(_not_applied(billing_log)) == 1
+        del owner
+
 
 class TestWebhookCanceled:
     async def test_payment_canceled_event_marks_payment_canceled(

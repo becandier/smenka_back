@@ -542,6 +542,19 @@ async def apply_payment(
     await session.refresh(payment)
     if payment.applied_at is not None:
         return payment
+    if payment.status != PaymentStatus.pending.value:
+        # Платёж уже обработан без применения (пропуск устаревшей ссылки,
+        # удалённая организация) или возвращён — решение окончательное. Правила
+        # пропуска зависят от времени (оплаченный период), поэтому повторная
+        # доставка вебхука после конца периода или после ручного возврата иначе
+        # применила бы уже отклонённый платёж.
+        logger.info(
+            "billing_apply_already_processed",
+            org_id=str(payment.organization_id),
+            payment_id=str(payment.id),
+            status=payment.status,
+        )
+        return payment
 
     now = datetime.now(UTC)
     paid_at = _parse_paid_at(provider_data)
