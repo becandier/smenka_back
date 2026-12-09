@@ -294,20 +294,13 @@ async def create_checkout(
             )
         months_remaining = option.months_remaining
         upgrade_amount_minor = option.amount_minor
-        upgrade_plan_code = option.to_plan_code
-        if (
-            not option.available
-            or months_remaining is None
-            or upgrade_amount_minor is None
-            or upgrade_plan_code is None
-        ):
+        if not option.available or months_remaining is None or upgrade_amount_minor is None:
             reason = option.reason or "not_applicable"
             raise PaymentError("UPGRADE_NOT_APPLICABLE", _UPGRADE_REASON_MESSAGES[reason], 409)
         final_months = months_remaining
-        amount_minor = upgrade_amount_minor
-        base_amount_minor = upgrade_amount_minor
+        amount_minor = base_amount_minor = upgrade_amount_minor
         discount_percent = 0
-        target_plan_code = upgrade_plan_code
+        target_plan_code = plan_code  # элемент найден по `to_plan_code == plan_code`
         from_plan_code = option.from_plan_code
 
     if amount_minor > settings.billing_max_payment_minor:
