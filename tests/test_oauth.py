@@ -702,6 +702,7 @@ async def test_autolink_to_unverified_account_drops_attacker_password(
     await db_session.refresh(user)
     assert user.is_verified is True
     assert user.password_hash is None
+    assert user.name == "Пользователь"  # имя регистранта не сохраняется
     codes = await db_session.execute(
         select(VerificationCode).where(VerificationCode.user_id == user_id)
     )
@@ -849,3 +850,36 @@ async def test_org_managed_account_login_by_linked_sub_still_works(
     )
 
     assert response.status_code == 200, response.text
+
+
+async def test_autolink_to_unverified_account_takes_name_from_provider(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_google: Callable[..., AsyncMock],
+) -> None:
+    await _configure_provider(db_session, "google", "web")
+    register = await client.post(
+        "/api/v1/auth/register",
+        json={"email": "named@example.com", "password": "Attacker123", "name": "Служба поддержки"},
+    )
+    assert register.status_code == 201, register.text
+    user_id = uuid.UUID(register.json()["data"]["user_id"])
+    mock_google(
+        OAuthClaims(
+            sub="google-sub-named",
+            email="named@example.com",
+            email_verified=True,
+            name="Анна Иванова",
+        )
+    )
+
+    response = await client.post(
+        "/api/v1/auth/oauth/google",
+        json={"id_token": "fake-token", "client_type": "web"},
+    )
+
+    assert response.status_code == 200, response.text
+    user = await db_session.get(User, user_id)
+    assert user is not None
+    await db_session.refresh(user)
+    assert user.name == "Анна Иванова"

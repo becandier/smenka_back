@@ -27,7 +27,7 @@ logger = get_logger(__name__)
 _DEFAULT_NAME = "Пользователь"
 
 
-async def _drop_pre_verification_credentials(session: AsyncSession, user: User) -> None:
+async def _drop_pre_verification_credentials(session: AsyncSession, user: User, name: str) -> None:
     """Автопривязка OAuth к неподтверждённому аккаунту (oauth_unverified_link).
 
     Владение почтой доказал провайдер, а не тот, кто регистрировал аккаунт:
@@ -37,9 +37,12 @@ async def _drop_pre_verification_credentials(session: AsyncSession, user: User) 
       `INVALID_CREDENTIALS`, что у OAuth-only пользователя; колонка nullable);
     - коды подтверждения email удаляются, как после `verify_email`;
     - refresh-токены отзываются (неподтверждённый вход их не выдаёт, но если
-      они есть — их выдали не владельцу почты).
+      они есть — их выдали не владельцу почты);
+    - имя, заданное регистрантом, заменяется именем от провайдера (или
+      дефолтным) — регистрант мог вписать туда что угодно.
     """
     user.password_hash = None
+    user.name = name
     await session.execute(delete(VerificationCode).where(VerificationCode.user_id == user.id))
     await revoke_all_refresh_tokens(session, user.id)
 
@@ -125,7 +128,9 @@ async def _link_or_register_user(
         )
         credentials_dropped = not user.is_verified
         if credentials_dropped:
-            await _drop_pre_verification_credentials(session, user)
+            await _drop_pre_verification_credentials(
+                session, user, claims.name or fallback_name or _DEFAULT_NAME
+            )
             user.is_verified = True
         await session.flush()
         if credentials_dropped:
