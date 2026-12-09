@@ -46,7 +46,6 @@ async def _drop_pre_verification_credentials(session: AsyncSession, user: User) 
         .where(RefreshToken.user_id == user.id, RefreshToken.revoked.is_(False))
         .values(revoked=True)
     )
-    logger.warning("oauth_link_unverified_user_credentials_dropped", user_id=str(user.id))
 
 
 async def _find_user_by_email_ci(session: AsyncSession, email: str) -> list[User]:
@@ -117,10 +116,15 @@ async def _link_or_register_user(
                 email=claims.email,
             )
         )
-        if not user.is_verified:
+        credentials_dropped = not user.is_verified
+        if credentials_dropped:
             await _drop_pre_verification_credentials(session, user)
             user.is_verified = True
         await session.flush()
+        if credentials_dropped:
+            # После flush: при IntegrityError привязки (повторный запрос с тем же
+            # sub) транзакция откатится, и лог не должен утверждать обратное.
+            logger.warning("oauth_link_unverified_user_credentials_dropped", user_id=str(user.id))
         return user
 
     user = User(
