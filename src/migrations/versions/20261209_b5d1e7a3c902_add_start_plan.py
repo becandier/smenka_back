@@ -78,8 +78,8 @@ def downgrade() -> None:
     ).one()
     if refs.subscriptions or refs.payments:
         raise RuntimeError(
-            "Откат tariff_start невозможен: на тариф 'start' ссылаются "
-            f"{refs.subscriptions} подписок и {refs.payments} платежей. "
+            "Откат tariff_start невозможен: на тариф 'start' ссылаются подписки "
+            f"({refs.subscriptions}) и платежи ({refs.payments}). "
             "Подписки переведите на другой тариф вручную (PATCH .../subscription), "
             "платежи — финансовая история, их не удаляют; без этого откатывать нельзя."
         )
