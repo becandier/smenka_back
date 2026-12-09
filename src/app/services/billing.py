@@ -174,6 +174,32 @@ def _legacy_upgrade_option(upgrades: list[UpgradeOption]) -> UpgradeOption:
     return upgrades[-1]
 
 
+# --- Продление: понижение тарифа только после оплаченного периода ----------------
+def _downgrade_locked_until(
+    sub: Subscription, current_plan: Plan, target_plan: Plan, now: datetime
+) -> datetime | None:
+    """Конец оплаченного периода, до которого продление на тариф дешевле текущего
+    запрещено (None — разрешено). Применённое продление сразу ставит тариф
+    платежа, и уже оплаченный дорогой период превратился бы в дешёвый. Триал
+    (нет `current_period_end`), past_due/grace и suspended (период закончился) —
+    понижение разрешено. Ручная смена тарифа super_admin этим не ограничена."""
+    period_end = sub.current_period_end
+    if period_end is None or period_end <= now:
+        return None
+    if target_plan.price_minor >= current_plan.price_minor:
+        return None
+    return period_end
+
+
+def _downgrade_locked_message(locked_until: datetime) -> str:
+    # Дата — в UTC: другие тексты billing дат не содержат, таймзоны организации
+    # здесь нет (решение координатора tariff_start, 2026-12-09).
+    return (
+        "Перейти на более дешёвый тариф можно после окончания оплаченного периода "
+        f"(до {locked_until.astimezone(UTC).strftime('%d.%m.%Y')})"
+    )
+
+
 # --- 2. Витрина: что и почём можно оплатить -------------------------------------
 async def get_billing_options(
     session: AsyncSession, settings: Settings, org_id: uuid.UUID
@@ -183,9 +209,12 @@ async def get_billing_options(
 
     plans = await entitlements.list_active_plans(session)
     periods = await list_active_billing_periods(session)
+    current_plan = await entitlements.get_plan(session, sub.plan_code)
 
     extend_items: list[dict[str, Any]] = []
     for plan in plans:
+        if _downgrade_locked_until(sub, current_plan, plan, now) is not None:
+            continue
         for period in periods:
             calc = billing_calc.compute_extend_amount(
                 plan.price_minor, period.months, period.discount_percent
@@ -275,6 +304,10 @@ async def create_checkout(
 
     if kind == PaymentKind.extend.value:
         plan = await entitlements.get_active_plan(session, plan_code)  # 404 PLAN_NOT_FOUND
+        current_plan = await entitlements.get_plan(session, sub.plan_code)
+        locked_until = _downgrade_locked_until(sub, current_plan, plan, now)
+        if locked_until is not None:
+            raise PaymentError("VALIDATION_ERROR", _downgrade_locked_message(locked_until), 422)
         period = await _get_active_billing_period(session, months)
         calc = billing_calc.compute_extend_amount(
             plan.price_minor, period.months, period.discount_percent
