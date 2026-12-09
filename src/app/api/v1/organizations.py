@@ -839,7 +839,7 @@ async def update_org_settings(
 
 
 async def _penalties_summaries(
-    session: SessionDep, org: Organization, user_id: uuid.UUID, shift_ids: list[uuid.UUID]
+    session: SessionDep, org: "Organization", user_id: uuid.UUID, shift_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, penalty_service.ShiftPenaltiesSummary] | None:
     """Сводки штрафов по сменам страницы (shift_penalties_column) или `None`, если
     у запрашивающего нет права `penalties`/`view` — тогда поле не раскрывает
