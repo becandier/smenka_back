@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # --- Публичные схемы (POST /auth/oauth/*, GET /auth/oauth/config) ---
 
@@ -31,12 +31,23 @@ class OAuthAppleRequest(BaseModel):
     )
     name: str | None = Field(
         default=None,
+        max_length=255,
         description=(
             "Имя из первой авторизации Apple (Apple присылает его только один раз). "
             "Используется только как отображаемое имя нового аккаунта (fallback), "
-            "не участвует в поиске/автолинке — подделка этого поля безопасна."
+            "не участвует в поиске/автолинке — подделка этого поля безопасна. "
+            "Пробелы по краям обрезаются; пустое после обрезки — как отсутствующее "
+            "(имя по умолчанию); длиннее 255 символов (`users.name`) — 422."
         ),
     )
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _strip_name(cls, v: object) -> object:
+        # mode="before": max_length проверяется уже по обрезанной строке.
+        if isinstance(v, str):
+            return v.strip() or None
+        return v
 
 
 class OAuthConfigProviderResponse(BaseModel):

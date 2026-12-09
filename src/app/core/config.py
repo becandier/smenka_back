@@ -207,6 +207,19 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return self
 
+    @model_validator(mode="after")
+    def _guard_production_email(self) -> "Settings":
+        # Без настроенной отправки писем код подтверждения возвращается прямо в
+        # ответе `POST /auth/register` (dev/CI-режим, см. `email_enabled`) — в проде
+        # это дало бы подтвердить чужой email (oauth_unverified_link).
+        if self.app_env == "production" and not self.email_enabled:
+            msg = (
+                "Email sending must be configured in production: EMAIL_PROVIDER=sendpulse "
+                "with SENDPULSE_API_KEY and SENDPULSE_FROM_EMAIL set"
+            )
+            raise ValueError(msg)
+        return self
+
 
 @lru_cache
 def get_settings() -> Settings:

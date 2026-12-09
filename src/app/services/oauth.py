@@ -6,14 +6,20 @@
 «Поиск/создание пользователя».
 """
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from src.app.core.logging import get_logger
 from src.app.core.security import create_access_token
 from src.app.models.oauth import OAuthIdentity, OAuthProviderSetting
-from src.app.models.user import User, UserRole
-from src.app.services.auth import AuthError, _create_refresh_token_db
+from src.app.models.user import User, UserRole, VerificationCode
+from src.app.services.auth import (
+    AuthError,
+    _create_refresh_token_db,
+    normalize_email,
+    revoke_all_refresh_tokens,
+)
 from src.app.services.oauth_provider_settings import get_provider_setting, require_provider_setting
 from src.app.services.oauth_tokens import (
     OAuthClaims,
@@ -21,12 +27,36 @@ from src.app.services.oauth_tokens import (
     verify_google_id_token,
 )
 
+logger = get_logger(__name__)
+
 _DEFAULT_NAME = "Пользователь"
+
+
+async def _drop_pre_verification_credentials(session: AsyncSession, user: User, name: str) -> None:
+    """Автопривязка OAuth к неподтверждённому аккаунту (oauth_unverified_link).
+
+    Владение почтой доказал провайдер, а не тот, кто регистрировал аккаунт:
+    пароль мог задать посторонний, зарегистрировавшись на чужой email. Поэтому
+    всё, что выдано до подтверждения, гасится:
+    - `password_hash = NULL` — вход паролем больше невозможен (тот же ответ
+      `INVALID_CREDENTIALS`, что у OAuth-only пользователя; колонка nullable);
+    - коды подтверждения email удаляются, как после `verify_email`;
+    - refresh-токены отзываются (неподтверждённый вход их не выдаёт, но если
+      они есть — их выдали не владельцу почты);
+    - имя, заданное регистрантом, заменяется именем от провайдера (или
+      дефолтным) — регистрант мог вписать туда что угодно.
+    """
+    user.password_hash = None
+    user.name = name
+    await session.execute(delete(VerificationCode).where(VerificationCode.user_id == user.id))
+    await revoke_all_refresh_tokens(session, user.id)
 
 
 async def _find_user_by_email_ci(session: AsyncSession, email: str) -> list[User]:
     """Все пользователи с совпадающим (без учёта регистра) email."""
-    result = await session.execute(select(User).where(func.lower(User.email) == email.lower()))
+    result = await session.execute(
+        select(User).where(func.lower(User.email) == normalize_email(email))
+    )
     return list(result.scalars().all())
 
 
@@ -84,6 +114,17 @@ async def _link_or_register_user(
                 400,
             )
         user = matches[0]
+        if user.created_by_org_id is not None:
+            # Учётку завела организация (admin_created_accounts): `is_verified=true`
+            # выставлен без подтверждения почты владельцем, пароль выдала
+            # организация. Автопривязка смешала бы вход организации и владельца
+            # адреса у провайдера. Вход по уже привязанному sub (выше) не затронут.
+            raise AuthError(
+                "OAUTH_LINK_ORG_MANAGED",
+                "Эта почта привязана к учётке, которую создала организация. "
+                "Войдите по логину и паролю, которые выдала организация.",
+                409,
+            )
         session.add(
             OAuthIdentity(
                 user_id=user.id,
@@ -92,13 +133,23 @@ async def _link_or_register_user(
                 email=claims.email,
             )
         )
-        if not user.is_verified:
+        credentials_dropped = not user.is_verified
+        if credentials_dropped:
+            await _drop_pre_verification_credentials(
+                session, user, claims.name or fallback_name or _DEFAULT_NAME
+            )
             user.is_verified = True
         await session.flush()
+        if credentials_dropped:
+            # После flush: конфликт уникальности привязки (гонка двух входов с
+            # одним sub — uq_oauth_identity_provider_sub) всплывает на flush, и до
+            # лога дело не доходит. Коммит делает эндпоинт позже; если сорвётся он,
+            # warning останется без изменений в БД — для сигнала это допустимо.
+            logger.warning("oauth_link_unverified_user_credentials_dropped", user_id=str(user.id))
         return user
 
     user = User(
-        email=claims.email,
+        email=normalize_email(claims.email),
         name=fallback_name or _DEFAULT_NAME,
         password_hash=None,
         is_verified=True,

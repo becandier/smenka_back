@@ -16,6 +16,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
@@ -676,21 +677,45 @@ class TestLoginByLoginOrEmail:
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "INVALID_CREDENTIALS"
 
-    async def test_ambiguous_email_case_match_rejected(
-        self, client: AsyncClient, db_session: AsyncSession
+    async def test_member_email_taken_case_insensitive(
+        self,
+        client: AsyncClient,
+        owner_headers: dict[str, str],
+        org: Organization,
+        employee_user: User,
     ):
-        """Два пользователя с разным регистром одного email (уникальность email
-        сейчас регистрозависима — известная особенность, вне scope) → вход по
-        нормализованному идентификатору находит >1 совпадение и отклоняется."""
-        await _create_user(db_session, "dup@example.com", "Первый")
-        await _create_user(db_session, "DUP@example.com", "Второй")
-
+        """oauth_unverified_link: занятость email — без учёта регистра."""
+        assert employee_user.email is not None
         response = await client.post(
-            "/api/v1/auth/login",
-            json={"login": "dup@example.com", "password": "Test1234"},
+            f"/api/v1/organizations/{org.id}/members",
+            headers=owner_headers,
+            json={"name": "Дубликат", "email": employee_user.email.upper()},
         )
-        assert response.status_code == 401
-        assert response.json()["error"]["code"] == "INVALID_CREDENTIALS"
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "EMAIL_TAKEN"
+
+    async def test_member_email_stored_lowercase(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        owner_headers: dict[str, str],
+        org: Organization,
+    ):
+        response = await client.post(
+            f"/api/v1/organizations/{org.id}/members",
+            headers=owner_headers,
+            json={"name": "Новый", "email": "New.Member@Example.com", "password": "Secret123"},
+        )
+        assert response.status_code == 201, response.text
+        result = await db_session.execute(
+            select(User.email).where(User.name == "Новый", User.created_by_org_id == org.id)
+        )
+        assert result.scalar_one() == "new.member@example.com"
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"login": "NEW.MEMBER@example.com", "password": "Secret123"},
+        )
+        assert login.status_code == 200, login.text
 
 
 class TestMemberResponseFields:

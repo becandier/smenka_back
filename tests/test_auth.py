@@ -1,4 +1,11 @@
+import uuid
+
+import pytest
 from httpx import AsyncClient
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.app.models.user import User
 
 
 class TestRegister:
@@ -62,6 +69,60 @@ class TestRegister:
             },
         )
         assert response.status_code == 422
+
+
+class TestEmailCaseInsensitive:
+    """oauth_unverified_link: email хранится в нижнем регистре, занятость —
+    без учёта регистра."""
+
+    async def test_register_case_variant_is_taken(self, client: AsyncClient):
+        first = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "victim@x.com", "password": "Password1", "name": "Victim"},
+        )
+        assert first.status_code == 201, first.text
+
+        second = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "Victim@x.com", "password": "Password1", "name": "Attacker"},
+        )
+        assert second.status_code == 409, second.text
+        assert second.json()["error"]["code"] == "EMAIL_TAKEN"
+
+    async def test_register_stores_lowercase_and_case_variants_work(
+        self, client: AsyncClient, db_session: AsyncSession
+    ):
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "Mixed.Case@Example.com", "password": "Password1", "name": "Mixed"},
+        )
+        assert reg.status_code == 201, reg.text
+        user = await db_session.get(User, uuid.UUID(reg.json()["data"]["user_id"]))
+        assert user is not None
+        assert user.email == "mixed.case@example.com"
+
+        verify = await client.post(
+            "/api/v1/auth/verify",
+            json={
+                "email": "MIXED.CASE@example.com",
+                "code": reg.json()["data"]["verification_code"],
+            },
+        )
+        assert verify.status_code == 200, verify.text
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "Mixed.Case@EXAMPLE.com", "password": "Password1"},
+        )
+        assert login.status_code == 200, login.text
+
+    async def test_db_rejects_case_duplicate_bypassing_services(self, db_session: AsyncSession):
+        """Уникальный индекс `uq_users_email_lower` держит инвариант и в обход сервисов."""
+        db_session.add(User(email="dup@example.com", password_hash=None, name="One"))
+        await db_session.commit()
+        db_session.add(User(email="DUP@example.com", password_hash=None, name="Two"))
+        with pytest.raises(IntegrityError):
+            await db_session.commit()
 
 
 class TestVerify:

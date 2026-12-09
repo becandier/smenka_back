@@ -50,13 +50,18 @@ class User(Base):
             unique=True,
             postgresql_where=text("login IS NOT NULL"),
         ),
-        # Не unique (email остаётся регистрозависимо уникальным — вне scope
-        # admin_created_accounts, см. комментарий у email ниже): только ускоряет
-        # `func.lower(User.email) == ...` в `services/auth._find_user_by_ident`
-        # (email-фолбэк входа) — без него это full scan на каждый логин по email,
-        # т.к. `ix_users_email` — обычный btree на самой колонке, lower() под
-        # него не попадает.
-        Index("ix_users_email_lower", text("lower(email)")),
+        # Уникальность email без учёта регистра (oauth_unverified_link): сервисы
+        # пишут email уже в нижнем регистре (`services/auth.normalize_email`), а
+        # индекс не даёт занять `Victim@x.com` рядом с `victim@x.com` в обход
+        # сервисов. Он же обслуживает поиск `func.lower(User.email) == ...`
+        # (вход, регистрация, OAuth). Частичный — NULL-email учёток с одним
+        # логином в уникальности не участвуют.
+        Index(
+            "uq_users_email_lower",
+            text("lower(email)"),
+            unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -66,7 +71,8 @@ class User(Base):
     )
     # nullable с admin_created_accounts: учётка, заведённая админом организации,
     # может не иметь email вообще (идентификатор — только login). unique(email)
-    # сохраняется — в PostgreSQL несколько NULL допустимы.
+    # сохраняется — в PostgreSQL несколько NULL допустимы. Хранится в нижнем
+    # регистре, уникальность без учёта регистра — `uq_users_email_lower` выше.
     email: Mapped[str | None] = mapped_column(String(255), unique=True, index=True, nullable=True)
     # Логин для входа (admin_created_accounts). Хранится как ввёл админ,
     # сравнение — по lower() (см. uq_users_login_lower выше и services/auth._find_user_by_ident).

@@ -11,17 +11,17 @@
 
 import uuid
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.logging import get_logger
 from src.app.core.security import generate_password, hash_password
 from src.app.models.organization import MemberRole, OrganizationMember
-from src.app.models.user import RefreshToken, User
+from src.app.models.user import User
 from src.app.services import entitlements, lockout
 from src.app.services.access_profile import AccessProfileError, get_active_profile
-from src.app.services.auth import get_user_by_email
+from src.app.services.auth import get_user_by_email, normalize_email, revoke_all_refresh_tokens
 from src.app.services.common import (
     AccessError,
     ensure_can_manage_member,
@@ -117,6 +117,7 @@ async def create_member(
     if login is not None:
         await _ensure_login_free(session, login)
     if email is not None:
+        email = normalize_email(email)
         await _ensure_email_free(session, email)
 
     role_obj = None
@@ -145,7 +146,7 @@ async def create_member(
         detail = str(exc.orig)
         if "uq_users_login_lower" in detail:
             raise OrgError("LOGIN_TAKEN", "Логин уже занят", 409) from exc
-        if "ix_users_email" in detail:
+        if "ix_users_email" in detail or "uq_users_email_lower" in detail:
             raise OrgError("EMAIL_TAKEN", "Email уже занят", 409) from exc
         raise
 
@@ -202,11 +203,7 @@ async def reset_password(
     user.password_hash = hash_password(plain_password)
     await session.flush()
 
-    await session.execute(
-        update(RefreshToken)
-        .where(RefreshToken.user_id == user.id, RefreshToken.revoked.is_(False))
-        .values(revoked=True)
-    )
+    await revoke_all_refresh_tokens(session, user.id)
 
     if user.login:
         await lockout.reset(user.login)
