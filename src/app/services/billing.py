@@ -13,8 +13,9 @@
 
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -120,11 +121,13 @@ class UpgradeOption:
 
 
 async def _build_upgrade_options(
-    session: AsyncSession, sub: Subscription, now: datetime
+    session: AsyncSession, sub: Subscription, now: datetime, max_amount_minor: int
 ) -> list[UpgradeOption]:
     """По элементу на каждый активный тариф дороже текущего тарифа подписки, по
     возрастанию цены. `to_plan_code`/`to_plan_name` заполнены всегда; сумма и
-    срок — только у доступных. Пустой список — текущий тариф самый дорогой."""
+    срок — только у доступных. Пустой список — текущий тариф самый дорогой.
+    Доплата выше `max_amount_minor` (`billing_max_payment_minor`) —
+    `available=false`, `reason="amount_limit"`: кнопка не должна вести в 422."""
     current_plan = await entitlements.get_plan(session, sub.plan_code)
     targets = [
         plan
@@ -149,20 +152,34 @@ async def _build_upgrade_options(
         ]
 
     months_remaining = billing_calc.compute_upgrade_months_remaining(current_period_end, now)
-    return [
-        UpgradeOption(
-            available=True,
-            from_plan_code=current_plan.code,
-            to_plan_code=target.code,
-            to_plan_name=target.name,
-            months_remaining=months_remaining,
-            amount_minor=billing_calc.compute_upgrade_amount(
-                current_plan.price_minor, target.price_minor, months_remaining
-            ),
-            current_period_end=current_period_end,
+    options: list[UpgradeOption] = []
+    for target in targets:
+        amount_minor = billing_calc.compute_upgrade_amount(
+            current_plan.price_minor, target.price_minor, months_remaining
         )
-        for target in targets
-    ]
+        if amount_minor > max_amount_minor:
+            options.append(
+                UpgradeOption(
+                    available=False,
+                    reason="amount_limit",
+                    from_plan_code=current_plan.code,
+                    to_plan_code=target.code,
+                    to_plan_name=target.name,
+                )
+            )
+            continue
+        options.append(
+            UpgradeOption(
+                available=True,
+                from_plan_code=current_plan.code,
+                to_plan_code=target.code,
+                to_plan_name=target.name,
+                months_remaining=months_remaining,
+                amount_minor=amount_minor,
+                current_period_end=current_period_end,
+            )
+        )
+    return options
 
 
 def _legacy_upgrade_option(upgrades: list[UpgradeOption]) -> UpgradeOption:
@@ -174,29 +191,52 @@ def _legacy_upgrade_option(upgrades: list[UpgradeOption]) -> UpgradeOption:
     return upgrades[-1]
 
 
-# --- Продление: понижение тарифа только после оплаченного периода ----------------
-def _downgrade_locked_until(
-    sub: Subscription, current_plan: Plan, target_plan: Plan, now: datetime
-) -> datetime | None:
-    """Конец оплаченного периода, до которого продление на тариф дешевле текущего
-    запрещено (None — разрешено). Применённое продление сразу ставит тариф
-    платежа, и уже оплаченный дорогой период превратился бы в дешёвый. Триал
-    (нет `current_period_end`), past_due/grace и suspended (период закончился) —
-    понижение разрешено. Ручная смена тарифа super_admin этим не ограничена."""
+# --- Продление в оплаченный период: только текущий тариф -------------------------
+def _extend_plan_locked(sub: Subscription, target_plan_code: str, now: datetime) -> bool:
+    """Продление на другой тариф запрещено, пока идёт оплаченный период
+    (эффективный статус `active`). Применённое продление сразу ставит тариф
+    платежа на весь период, поэтому оплаченный период сменил бы цену: дешевле —
+    теряем разницу за уже оплаченное, дороже — дорогой тариф на остаток без
+    доплаты (Старт на 6 мес + Премиум на 1 мес = Премиум на ~7 мес). На дороже —
+    апгрейд с доплатой, на дешевле — после окончания периода. Триал, past_due
+    (grace), suspended и canceled — без ограничений. Ручная смена тарифа
+    super_admin этим не ограничена."""
+    return (
+        target_plan_code != sub.plan_code
+        and entitlements.compute_effective_status(sub, now) == EffectiveStatus.active
+    )
+
+
+async def _org_timezone(session: AsyncSession, org_id: uuid.UUID) -> tzinfo:
+    """Таймзона организации для дат в текстах; битое значение — UTC, как в
+    `checklist_notification._org_timezone`."""
+    org = await session.get(Organization, org_id)
+    if org is None:
+        return UTC
+    try:
+        return ZoneInfo(org.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        return UTC
+
+
+async def _extend_plan_locked_message(
+    session: AsyncSession, org_id: uuid.UUID, sub: Subscription, target_plan: Plan
+) -> str:
+    current_plan = await entitlements.get_plan(session, sub.plan_code)
+    if target_plan.price_minor > current_plan.price_minor:
+        return (
+            "Перейти на более дорогой тариф можно доплатой — кнопка "
+            f"„Перейти на {target_plan.name}“"
+        )
     period_end = sub.current_period_end
-    if period_end is None or period_end <= now:
-        return None
-    if target_plan.price_minor >= current_plan.price_minor:
-        return None
-    return period_end
-
-
-def _downgrade_locked_message(locked_until: datetime) -> str:
-    # Дата — в UTC: другие тексты billing дат не содержат, таймзоны организации
-    # здесь нет (решение координатора tariff_start, 2026-12-09).
+    if period_end is None:
+        # Эффективный `active` без конца периода невозможен (без него —
+        # suspended); ветка для сужения типа.
+        return "Перейти на более дешёвый тариф можно после окончания оплаченного периода"
+    local_end = period_end.astimezone(await _org_timezone(session, org_id))
     return (
         "Перейти на более дешёвый тариф можно после окончания оплаченного периода "
-        f"(до {locked_until.astimezone(UTC).strftime('%d.%m.%Y')})"
+        f"(до {local_end.strftime('%d.%m.%Y')})"
     )
 
 
@@ -209,11 +249,10 @@ async def get_billing_options(
 
     plans = await entitlements.list_active_plans(session)
     periods = await list_active_billing_periods(session)
-    current_plan = await entitlements.get_plan(session, sub.plan_code)
 
     extend_items: list[dict[str, Any]] = []
     for plan in plans:
-        if _downgrade_locked_until(sub, current_plan, plan, now) is not None:
+        if _extend_plan_locked(sub, plan.code, now):
             continue
         for period in periods:
             calc = billing_calc.compute_extend_amount(
@@ -234,7 +273,7 @@ async def get_billing_options(
                 }
             )
 
-    upgrades = await _build_upgrade_options(session, sub, now)
+    upgrades = await _build_upgrade_options(session, sub, now, settings.billing_max_payment_minor)
 
     return {
         "currency": "RUB",
@@ -304,10 +343,9 @@ async def create_checkout(
 
     if kind == PaymentKind.extend.value:
         plan = await entitlements.get_active_plan(session, plan_code)  # 404 PLAN_NOT_FOUND
-        current_plan = await entitlements.get_plan(session, sub.plan_code)
-        locked_until = _downgrade_locked_until(sub, current_plan, plan, now)
-        if locked_until is not None:
-            raise PaymentError("VALIDATION_ERROR", _downgrade_locked_message(locked_until), 422)
+        if _extend_plan_locked(sub, plan.code, now):
+            message = await _extend_plan_locked_message(session, org_id, sub, plan)
+            raise PaymentError("VALIDATION_ERROR", message, 422)
         period = await _get_active_billing_period(session, months)
         calc = billing_calc.compute_extend_amount(
             plan.price_minor, period.months, period.discount_percent
@@ -319,7 +357,9 @@ async def create_checkout(
         target_plan_code = plan.code
         from_plan_code: str | None = None
     else:
-        upgrades = await _build_upgrade_options(session, sub, now)
+        upgrades = await _build_upgrade_options(
+            session, sub, now, settings.billing_max_payment_minor
+        )
         option = next((o for o in upgrades if o.to_plan_code == plan_code), None)
         if option is None:
             raise PaymentError(
@@ -327,6 +367,11 @@ async def create_checkout(
             )
         months_remaining = option.months_remaining
         upgrade_amount_minor = option.amount_minor
+        if option.reason == "amount_limit":
+            # Тот же ответ, что и до `amount_limit` в витрине (проверка суммы ниже).
+            raise PaymentError(
+                "PAYMENT_AMOUNT_LIMIT", "Сумма платежа превышает допустимый лимит", 422
+            )
         if not option.available or months_remaining is None or upgrade_amount_minor is None:
             reason = option.reason or "not_applicable"
             raise PaymentError("UPGRADE_NOT_APPLICABLE", _UPGRADE_REASON_MESSAGES[reason], 409)
@@ -533,6 +578,18 @@ async def apply_payment(
     period_end_before = sub.current_period_end
 
     if payment.kind == PaymentKind.extend.value:
+        if _extend_plan_locked(sub, payment.plan_code, now):
+            # Ссылка на продление другого тарифа, оплаченная, когда оплаченный
+            # период уже идёт (счёт выставлен в триале или до апгрейда) — то же
+            # правило, что в checkout.
+            return await _mark_paid_not_applied(
+                session,
+                payment,
+                sub,
+                paid_at,
+                event="billing_extend_not_applied",
+                reason="plan_changed_during_paid_period",
+            )
         months = payment.months
         if months is None:
             # Инвариант нарушен: extend-платёж обязан фиксировать months при
@@ -556,22 +613,18 @@ async def apply_payment(
         note = f"{months} мес, -{payment.discount_percent}% (онлайн-оплата)"
     else:
         target_plan = await entitlements.get_plan(session, payment.plan_code)
-        skip_reason = await _upgrade_skip_reason(session, sub, target_plan, provider_data)
+        skip_reason = await _upgrade_skip_reason(
+            session, sub, payment, target_plan, provider_data, now
+        )
         if skip_reason is not None:
-            # Как с удалённой организацией: succeeded, но не применяем,
-            # `applied_at` остаётся NULL; возврат — вручную в ЛК ЮKassa.
-            payment.status = PaymentStatus.succeeded.value
-            payment.paid_at = paid_at
-            await session.flush()
-            logger.error(
-                "billing_upgrade_not_applied",
+            return await _mark_paid_not_applied(
+                session,
+                payment,
+                sub,
+                paid_at,
+                event="billing_upgrade_not_applied",
                 reason=skip_reason,
-                org_id=str(payment.organization_id),
-                payment_id=str(payment.id),
-                payment_plan_code=payment.plan_code,
-                subscription_plan_code=sub.plan_code,
             )
-            return payment
         sub.plan_code = target_plan.code
         note = f"апгрейд до тарифа {target_plan.name}, {payment.months} мес (онлайн-оплата)"
 
@@ -611,8 +664,40 @@ async def apply_payment(
     return payment
 
 
+async def _mark_paid_not_applied(
+    session: AsyncSession,
+    payment: Payment,
+    sub: Subscription,
+    paid_at: datetime,
+    *,
+    event: str,
+    reason: str,
+) -> Payment:
+    """Как с удалённой организацией: succeeded, но не применяем, `applied_at`
+    остаётся NULL (строка подсвечена в списке платежей super_admin); возврат —
+    вручную в ЛК ЮKassa."""
+    payment.status = PaymentStatus.succeeded.value
+    payment.paid_at = paid_at
+    await session.flush()
+    logger.error(
+        event,
+        reason=reason,
+        org_id=str(payment.organization_id),
+        payment_id=str(payment.id),
+        payment_plan_code=payment.plan_code,
+        payment_months=payment.months,
+        subscription_plan_code=sub.plan_code,
+    )
+    return payment
+
+
 async def _upgrade_skip_reason(
-    session: AsyncSession, sub: Subscription, target_plan: Plan, provider_data: dict[str, Any]
+    session: AsyncSession,
+    sub: Subscription,
+    payment: Payment,
+    target_plan: Plan,
+    provider_data: dict[str, Any],
+    now: datetime,
 ) -> str | None:
     """Почему оплаченный апгрейд нельзя применить к подписке (None — можно).
 
@@ -621,8 +706,8 @@ async def _upgrade_skip_reason(
     Старт → Премиум), повторная оплата того же апгрейда, ручная смена
     super_admin, — сумма уже неверна: применение либо берёт переплату молча,
     либо понижает тариф. Такой платёж требует ручного разбора и возврата.
-    Платежи до tariff_start не несут `from_plan_code` — для них остаётся только
-    проверка, что целевой тариф дороже текущего."""
+    Платежи до tariff_start не несут `from_plan_code` — для них остаются
+    проверки цены и остатка периода."""
     metadata = provider_data.get("metadata") or {}
     from_plan_code = metadata.get(_FROM_PLAN_METADATA_KEY)
     if from_plan_code is not None and from_plan_code != sub.plan_code:
@@ -630,6 +715,15 @@ async def _upgrade_skip_reason(
     current_plan = await entitlements.get_plan(session, sub.plan_code)
     if target_plan.price_minor <= current_plan.price_minor:
         return "target_not_more_expensive"
+    # Доплата покрывает `payment.months` месяцев остатка на момент checkout. Если
+    # с тех пор период продлили (оплачено продление по более ранней ссылке),
+    # остаток больше оплаченного — апгрейд дал бы дорогой тариф на неоплаченные
+    # месяцы.
+    period_end = sub.current_period_end
+    if period_end is None or payment.months is None:
+        return "period_changed"
+    if billing_calc.compute_upgrade_months_remaining(period_end, now) > payment.months:
+        return "period_changed"
     return None
 
 

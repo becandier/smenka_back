@@ -341,6 +341,45 @@ class TestBillingOptions:
         assert upgrade["reason"] == "not_applicable"
         del owner
 
+    async def test_upgrade_over_payment_limit_is_unavailable(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Доплата выше `billing_max_payment_minor` — `available=false`,
+        `reason="amount_limit"` в `upgrades[]` и в одиночном `upgrade`; checkout —
+        прежний 422 PAYMENT_AMOUNT_LIMIT."""
+        monkeypatch.setattr(settings, "billing_max_payment_minor", 1_000_000)
+        create_mock = _mock_create_payment(monkeypatch, "provider-pay-amount-limit")
+        owner, org = await _org_with_sub(
+            db_session, "opt-limit", plan_code="start", **_active_period(days_left=40)
+        )
+        headers = await _login(client, "opt-limit@example.com")
+
+        resp = await client.get(f"/api/v1/organizations/{org.id}/billing/options", headers=headers)
+        data = _data(resp)
+        standard, premium = data["upgrades"]
+        assert standard["available"] is True
+        assert standard["amount_minor"] == 500_000
+        assert premium["to_plan_code"] == "premium"
+        assert premium["available"] is False
+        assert premium["reason"] == "amount_limit"
+        assert premium["amount_minor"] is None
+        assert premium["months_remaining"] is None
+        assert data["upgrade"] == premium
+
+        checkout = await client.post(
+            f"/api/v1/organizations/{org.id}/billing/checkout",
+            headers=headers,
+            json={"kind": "upgrade", "plan_code": "premium"},
+        )
+        assert checkout.status_code == 422, checkout.text
+        assert _err(checkout) == "PAYMENT_AMOUNT_LIMIT"
+        create_mock.assert_not_awaited()
+        del owner
+
     async def test_variants_over_payment_limit_are_excluded(
         self,
         client: AsyncClient,
@@ -733,10 +772,11 @@ class TestBillingCheckout:
 
 
 # --- RBAC + scope --------------------------------------------------------------------
-class TestExtendDowngradeDuringPaidPeriod:
-    """tariff_start (решение координатора): продление на тариф дешевле текущего
-    запрещено, пока идёт оплаченный период; после него, в триале и в suspended
-    — разрешено."""
+class TestExtendDuringPaidPeriod:
+    """tariff_start: пока идёт оплаченный период (эффективный статус active),
+    продлевать можно только текущий тариф. На дороже — апгрейд с доплатой, на
+    дешевле — после окончания периода (дата — в таймзоне организации). Триал,
+    past_due и suspended — без ограничений."""
 
     async def _extend_plans(
         self, client: AsyncClient, org: Organization, headers: dict[str, str]
@@ -754,38 +794,104 @@ class TestExtendDowngradeDuringPaidPeriod:
             json={"kind": "extend", "plan_code": plan_code, "months": 1},
         )
 
-    async def test_standard_with_paid_period_cannot_extend_start(
+    async def test_standard_with_paid_period_extends_only_standard(
         self,
         client: AsyncClient,
         db_session: AsyncSession,
         yookassa_on: None,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        create_mock = _mock_create_payment(monkeypatch, "provider-pay-downgrade-locked")
-        period_end = datetime(2099, 3, 15, 23, 30, tzinfo=UTC)
+        create_mock = _mock_create_payment(monkeypatch, "provider-pay-paid-period-std")
         owner, org = await _org_with_sub(
             db_session,
             "ext-lock1",
             plan_code="standard",
             status="active",
             current_period_start=datetime.now(UTC) - timedelta(days=10),
-            current_period_end=period_end,
+            current_period_end=datetime(2099, 3, 15, 23, 30, tzinfo=UTC),
         )
         headers = await _login(client, "ext-lock1@example.com")
 
-        assert await self._extend_plans(client, org, headers) == ["standard", "premium"]
+        assert await self._extend_plans(client, org, headers) == ["standard"]
 
-        resp = await self._checkout_extend(client, org, headers, "start")
-        assert resp.status_code == 422, resp.text
-        assert _err(resp) == "VALIDATION_ERROR"
-        assert resp.json()["error"]["message"] == (
+        cheaper = await self._checkout_extend(client, org, headers, "start")
+        assert cheaper.status_code == 422, cheaper.text
+        assert _err(cheaper) == "VALIDATION_ERROR"
+        # Europe/Moscow (таймзона организации по умолчанию): 15.03 23:30 UTC = 16.03.
+        assert cheaper.json()["error"]["message"] == (
             "Перейти на более дешёвый тариф можно после окончания оплаченного периода "
-            "(до 15.03.2099)"
+            "(до 16.03.2099)"
+        )
+
+        pricier = await self._checkout_extend(client, org, headers, "premium")
+        assert pricier.status_code == 422, pricier.text
+        assert _err(pricier) == "VALIDATION_ERROR"
+        assert pricier.json()["error"]["message"] == (
+            "Перейти на более дорогой тариф можно доплатой — кнопка „Перейти на Премиум“"
         )
         create_mock.assert_not_awaited()
 
-        # Тот же и более дорогой тариф продлеваются как раньше.
         assert (await self._checkout_extend(client, org, headers, "standard")).status_code == 200
+        del owner
+
+    @pytest.mark.parametrize(
+        ("timezone", "period_end", "expected_date"),
+        [
+            ("Europe/Moscow", datetime(2099, 3, 15, 23, 30, tzinfo=UTC), "16.03.2099"),
+            ("America/New_York", datetime(2099, 3, 16, 2, 0, tzinfo=UTC), "15.03.2099"),
+        ],
+    )
+    async def test_cheaper_plan_date_in_org_timezone(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        timezone: str,
+        period_end: datetime,
+        expected_date: str,
+    ):
+        prefix = f"ext-tz-{timezone.split('/')[1].lower()}"
+        owner, org = await _org_with_sub(
+            db_session,
+            prefix,
+            plan_code="premium",
+            status="active",
+            current_period_start=datetime.now(UTC) - timedelta(days=10),
+            current_period_end=period_end,
+        )
+        org.timezone = timezone
+        await db_session.commit()
+        headers = await _login(client, f"{prefix}@example.com")
+
+        resp = await self._checkout_extend(client, org, headers, "standard")
+
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error"]["message"].endswith(f"(до {expected_date})")
+        del owner
+
+    async def test_start_with_paid_period_cannot_extend_premium(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        yookassa_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Старт оплачен на 6 мес: продление Премиума на 1 мес включило бы
+        Премиум сразу на ~7 мес без доплаты за остаток."""
+        create_mock = _mock_create_payment(monkeypatch, "provider-pay-start-premium")
+        owner, org = await _org_with_sub(
+            db_session, "ext-lock-start", plan_code="start", **_active_period(days_left=180)
+        )
+        headers = await _login(client, "ext-lock-start@example.com")
+
+        assert await self._extend_plans(client, org, headers) == ["start"]
+        for target, name in (("standard", "Стандарт"), ("premium", "Премиум")):
+            resp = await self._checkout_extend(client, org, headers, target)
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["error"]["message"] == (
+                f"Перейти на более дорогой тариф можно доплатой — кнопка „Перейти на {name}“"
+            )
+        create_mock.assert_not_awaited()
         del owner
 
     async def test_premium_with_paid_period_sees_only_premium(
@@ -802,7 +908,7 @@ class TestExtendDowngradeDuringPaidPeriod:
         "days_since_period_end",
         [2, 30],  # past_due (grace) и suspended
     )
-    async def test_after_paid_period_cheaper_plan_is_allowed(
+    async def test_after_paid_period_any_plan_is_allowed(
         self,
         client: AsyncClient,
         db_session: AsyncSession,
@@ -810,7 +916,6 @@ class TestExtendDowngradeDuringPaidPeriod:
         monkeypatch: pytest.MonkeyPatch,
         days_since_period_end: int,
     ):
-        _mock_create_payment(monkeypatch, f"provider-pay-downgrade-{days_since_period_end}")
         now = datetime.now(UTC)
         prefix = f"ext-lock3-{days_since_period_end}"
         owner, org = await _org_with_sub(
@@ -824,9 +929,14 @@ class TestExtendDowngradeDuringPaidPeriod:
         headers = await _login(client, f"{prefix}@example.com")
 
         assert await self._extend_plans(client, org, headers) == ["start", "standard", "premium"]
-        resp = await self._checkout_extend(client, org, headers, "start")
-        assert resp.status_code == 200, resp.text
-        assert _data(resp)["amount_minor"] == 250_000
+        _mock_create_payment(monkeypatch, f"provider-pay-cheaper-{days_since_period_end}")
+        cheaper = await self._checkout_extend(client, org, headers, "start")
+        assert cheaper.status_code == 200, cheaper.text
+        assert _data(cheaper)["amount_minor"] == 250_000
+        _mock_create_payment(monkeypatch, f"provider-pay-pricier-{days_since_period_end}")
+        pricier = await self._checkout_extend(client, org, headers, "premium")
+        assert pricier.status_code == 200, pricier.text
+        assert _data(pricier)["amount_minor"] == 1_000_000
         del owner
 
     async def test_trial_sees_all_plans(
