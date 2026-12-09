@@ -11,12 +11,14 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.app.api.v1 import organizations as organizations_api
 from src.app.core.security import hash_password
 from src.app.models.access_profile import OrganizationAccessProfile
 from src.app.models.organization import MemberRole, Organization, OrganizationMember
@@ -52,6 +54,8 @@ async def _member(
     org: Organization,
     user: User,
     profile_permissions: dict[str, str] | None = None,
+    *,
+    role: MemberRole = MemberRole.employee,
 ) -> OrganizationMember:
     profile_id = None
     if profile_permissions is not None:
@@ -66,7 +70,7 @@ async def _member(
     member = OrganizationMember(
         organization_id=org.id,
         user_id=user.id,
-        role=MemberRole.employee,
+        role=role,
         access_profile_id=profile_id,
     )
     db_session.add(member)
@@ -323,6 +327,70 @@ class TestPenaltiesSummaryPermissions:
         items = _data(await client.get("/api/v1/shifts", headers=headers))["items"]
         assert [item["id"] for item in items] == [str(shift.id)]
         assert items[0]["penalties_summary"] is None
+
+
+class TestPenaltiesSummaryPermissionCheck:
+    """Полный администратор (owner/admin) видит все разделы — `has_permission`
+    для `penalties` не вызывается; обладатель профиля — проверяется."""
+
+    @pytest.mark.parametrize("as_admin_member", [False, True])
+    async def test_full_admin_skips_penalties_permission_check(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+        as_admin_member: bool,
+    ):
+        shift = await _shift(db_session, employee, org, hours_ago=5)
+        await _penalty(db_session, org, employee_member, owner, 50_000, shift=shift)
+        email = "pen-owner@example.com"
+        if as_admin_member:
+            email = "pen-admin@example.com"
+            admin = await _user(db_session, email)
+            await _member(db_session, org, admin, role=MemberRole.admin)
+        headers = await _login(client, email)
+        spy = AsyncMock(wraps=organizations_api.has_permission)
+        monkeypatch.setattr(organizations_api, "has_permission", spy)
+
+        items = _data(await client.get(f"/api/v1/organizations/{org.id}/shifts", headers=headers))[
+            "items"
+        ]
+        detail = _data(
+            await client.get(f"/api/v1/organizations/{org.id}/shifts/{shift.id}", headers=headers)
+        )
+
+        assert items[0]["penalties_summary"]["count"] == 1
+        assert detail["penalties_summary"]["count"] == 1
+        spy.assert_not_awaited()
+
+    async def test_profile_holder_penalties_permission_checked(
+        self,
+        client: AsyncClient,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        owner: User,
+        org: Organization,
+        employee: User,
+        employee_member: OrganizationMember,
+    ):
+        shift = await _shift(db_session, employee, org, hours_ago=5)
+        await _penalty(db_session, org, employee_member, owner, 50_000, shift=shift)
+        viewer = await _user(db_session, "pen-profile-spy@example.com")
+        await _member(db_session, org, viewer, {"shifts": "view", "penalties": "view"})
+        headers = await _login(client, "pen-profile-spy@example.com")
+        spy = AsyncMock(wraps=organizations_api.has_permission)
+        monkeypatch.setattr(organizations_api, "has_permission", spy)
+
+        items = _data(await client.get(f"/api/v1/organizations/{org.id}/shifts", headers=headers))[
+            "items"
+        ]
+
+        assert items[0]["penalties_summary"]["count"] == 1
+        spy.assert_awaited_once()
 
 
 class TestPenaltiesSummaryQueries:

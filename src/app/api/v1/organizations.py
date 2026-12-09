@@ -839,15 +839,21 @@ async def update_org_settings(
 
 
 async def _penalties_summaries(
-    session: SessionDep, org: "Organization", user_id: uuid.UUID, shift_ids: list[uuid.UUID]
+    session: SessionDep,
+    org: "Organization",
+    user_id: uuid.UUID,
+    shift_ids: list[uuid.UUID],
+    *,
+    is_full_admin: bool,
 ) -> dict[uuid.UUID, penalty_service.ShiftPenaltiesSummary] | None:
     """Сводки штрафов по сменам страницы (shift_penalties_column) или `None`, если
     у запрашивающего нет права `penalties`/`view` — тогда поле не раскрывает
-    штрафы даже суммой. Тарифный гейтинг (`fines`) не применяется: выписанные
-    штрафы остаются видны после даунгрейда."""
+    штрафы даже суммой. Полный администратор (`ensure_permission` вернул True)
+    видит все разделы — право не перепроверяем. Тарифный гейтинг (`fines`) не
+    применяется: выписанные штрафы остаются видны после даунгрейда."""
     if not shift_ids:
         return {}
-    if not await has_permission(session, org, user_id, "penalties", "view"):
+    if not is_full_admin and not await has_permission(session, org, user_id, "penalties", "view"):
         return None
     return await penalty_service.get_penalties_summary_for_shifts(session, org.id, shift_ids)
 
@@ -912,7 +918,7 @@ async def list_org_shifts(
     order: str = Query("desc", description="Направление: asc или desc"),
 ) -> ApiResponse:
     org = await org_service.get_organization(session, org_id)
-    await ensure_permission(session, org, user.id, "shifts", "view")
+    is_full_admin = await ensure_permission(session, org, user.id, "shifts", "view")
 
     from src.app.models.shift import ShiftStatus as ShiftStatusEnum
     from src.app.services.shift import ShiftError
@@ -963,7 +969,9 @@ async def list_org_shifts(
     overtime_map = await overtime_service.get_latest_overtime_for_shifts(
         session, [s.id for s in shifts]
     )
-    penalties = await _penalties_summaries(session, org, user.id, [s.id for s in shifts])
+    penalties = await _penalties_summaries(
+        session, org, user.id, [s.id for s in shifts], is_full_admin=is_full_admin
+    )
     return ApiResponse.success(
         ShiftListResponse(
             items=[
@@ -1017,7 +1025,7 @@ async def get_org_shift(
     ),
 ) -> ApiResponse:
     org = await org_service.get_organization(session, org_id)
-    await ensure_permission(session, org, user.id, "shifts", "view")
+    is_full_admin = await ensure_permission(session, org, user.id, "shifts", "view")
 
     shift = await shift_service.get_org_shift_detail(
         session, org_id, shift_id, include_deleted=include_deleted
@@ -1028,7 +1036,9 @@ async def get_org_shift(
         session, [shift.id]
     )
     overtime_map = await overtime_service.get_latest_overtime_for_shifts(session, [shift.id])
-    penalties = await _penalties_summaries(session, org, user.id, [shift.id])
+    penalties = await _penalties_summaries(
+        session, org, user.id, [shift.id], is_full_admin=is_full_admin
+    )
     late_tolerance = org.settings.late_tolerance_minutes if org.settings is not None else 0
     return ApiResponse.success(
         _shift_to_response(
