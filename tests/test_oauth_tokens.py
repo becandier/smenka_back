@@ -179,6 +179,80 @@ async def test_google_wrong_issuer_raises_invalid_token(
         await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
 
     assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    # Тот же текст, что у прежней ручной проверки iss (до переноса в PyJWT).
+    assert exc_info.value.message == "Невалидный издатель токена"
+
+
+async def test_google_accepts_both_issuer_spellings(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    for issuer in ("accounts.google.com", "https://accounts.google.com"):
+        token = _sign_token(_base_claims(iss=issuer))
+        claims = await oauth_tokens.verify_google_id_token(
+            token, expected_client_id="expected-client-id"
+        )
+        assert claims.sub == "provider-user-123"
+
+
+def _without(claims: dict[str, Any], name: str) -> dict[str, Any]:
+    return {key: value for key, value in claims.items() if key != name}
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("aud", "Невалидный id-токен"),
+        ("exp", "Невалидный id-токен"),
+        ("iat", "Невалидный id-токен"),
+        ("iss", "Невалидный издатель токена"),
+        ("sub", "В токене отсутствует sub"),
+    ],
+)
+async def test_google_token_without_required_claim_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock], missing: str, message: str
+) -> None:
+    """exp/iat/iss/aud/sub обязательны. Без aud python-jose пропускал проверку
+    аудитории целиком — теперь такой токен отклоняется."""
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_without(_base_claims(), missing))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == message
+
+
+async def test_google_iat_in_future_beyond_leeway_rejected(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    mock_fetch_jwks(FAKE_JWKS)
+    token = _sign_token(_base_claims(iat=datetime.now(UTC) + timedelta(seconds=60)))
+
+    with pytest.raises(AuthError) as exc_info:
+        await oauth_tokens.verify_google_id_token(token, expected_client_id="expected-client-id")
+
+    assert exc_info.value.code == "INVALID_OAUTH_TOKEN"
+    assert exc_info.value.status_code == 400
+
+
+async def test_google_clock_jitter_within_leeway_accepted(
+    mock_fetch_jwks: Callable[[dict[str, Any]], AsyncMock],
+) -> None:
+    """Допуск 10 с: iat чуть впереди наших часов и только что истёкший exp проходят."""
+    mock_fetch_jwks(FAKE_JWKS)
+    now = datetime.now(UTC)
+    token = _sign_token(
+        _base_claims(iat=now + timedelta(seconds=3), exp=now - timedelta(seconds=3))
+    )
+
+    claims = await oauth_tokens.verify_google_id_token(
+        token, expected_client_id="expected-client-id"
+    )
+
+    assert claims.sub == "provider-user-123"
 
 
 async def test_google_malformed_token_raises_invalid_token(

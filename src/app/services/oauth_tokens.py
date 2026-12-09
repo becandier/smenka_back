@@ -7,6 +7,7 @@
 
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -21,6 +22,14 @@ GOOGLE_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"
 APPLE_ISSUERS = frozenset({"https://appleid.apple.com"})
 
 _JWKS_CACHE_TTL_SECONDS = 3600.0
+
+# Допуск по часам для exp/nbf/iat: часы прода синхронизированы NTP, это страховка
+# от джиттера между нами и провайдером (iat «из будущего» на доли секунды).
+_CLOCK_LEEWAY = timedelta(seconds=10)
+# Без любого из них id-токен невалиден (Google и Apple кладут все пять).
+_REQUIRED_CLAIMS = ["exp", "iat", "iss", "aud", "sub"]
+_INVALID_ISSUER_MESSAGE = "Невалидный издатель токена"
+_MISSING_CLAIM_MESSAGES = {"iss": _INVALID_ISSUER_MESSAGE, "sub": "В токене отсутствует sub"}
 
 # {jwks_url: (jwks_document, fetched_at_monotonic)}
 _jwks_cache: dict[str, tuple[dict[str, Any], float]] = {}
@@ -102,7 +111,12 @@ async def _decode_id_token(
     expected_issuers: frozenset[str],
     expected_client_id: str,
 ) -> dict[str, Any]:
-    """Общий хелпер: достать JWKS, найти ключ по kid, проверить подпись/aud/exp/iss."""
+    """Общий хелпер: достать JWKS, найти ключ по kid, проверить подпись и claims.
+
+    Подпись (RS256), `exp`/`iat`/`nbf` (с допуском `_CLOCK_LEEWAY`), `aud`, `iss`
+    (любой из `expected_issuers`) и наличие `_REQUIRED_CLAIMS` проверяет PyJWT.
+    Все отказы — `400 INVALID_OAUTH_TOKEN`; тексты для неверного/отсутствующего
+    `iss` и отсутствующего `sub` — прежние, как до переноса проверок в PyJWT."""
     try:
         unverified_header = jwt.get_unverified_header(id_token)
     except jwt.PyJWTError as exc:
@@ -113,19 +127,23 @@ async def _decode_id_token(
     # PyJWTError, а не InvalidTokenError: ключ строится из JWKS провайдера, и битый
     # ключ (InvalidKeyError/PyJWKError) — тоже невалидный токен для клиента.
     try:
-        # Алгоритм ключа фиксируется RS256 независимо от `alg` в JWK. exp и aud
-        # PyJWT проверяет сам; iss — ниже, т.к. у Google их два допустимых варианта.
+        # Алгоритм ключа фиксируется RS256 независимо от `alg` в JWK.
         claims: dict[str, Any] = jwt.decode(
             id_token,
             jwt.PyJWK(jwk, algorithm="RS256"),
             algorithms=["RS256"],
             audience=expected_client_id,
+            issuer=expected_issuers,
+            leeway=_CLOCK_LEEWAY,
+            options={"require": _REQUIRED_CLAIMS},
         )
+    except jwt.InvalidIssuerError as exc:
+        raise AuthError("INVALID_OAUTH_TOKEN", _INVALID_ISSUER_MESSAGE, 400) from exc
+    except jwt.MissingRequiredClaimError as exc:
+        message = _MISSING_CLAIM_MESSAGES.get(exc.claim, "Невалидный id-токен")
+        raise AuthError("INVALID_OAUTH_TOKEN", message, 400) from exc
     except jwt.PyJWTError as exc:
         raise AuthError("INVALID_OAUTH_TOKEN", "Невалидный id-токен", 400) from exc
-
-    if claims.get("iss") not in expected_issuers:
-        raise AuthError("INVALID_OAUTH_TOKEN", "Невалидный издатель токена", 400)
 
     return claims
 
