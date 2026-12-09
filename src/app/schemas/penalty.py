@@ -103,6 +103,9 @@ class PenaltyResponse(BaseModel):
     occurred_at: datetime = Field(description="Дата/момент штрафа (UTC)")
     comment: str | None = Field(default=None, description="Доп. комментарий или null")
     created_by_user_id: str = Field(description="UUID назначившего (admin/owner)")
+    created_by_name: str = Field(
+        description="Имя назначившего (User.name); пользователь не найден — «Unknown»",
+    )
     is_deleted: bool = Field(description="Штраф снят (мягкое удаление)")
     deleted_at: datetime | None = Field(default=None, description="Момент снятия или null")
     created_at: datetime = Field(description="Момент создания")

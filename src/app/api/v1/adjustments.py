@@ -14,6 +14,7 @@ from src.app.schemas.adjustment import (
     AdjustmentDeletedResponse,
     AdjustmentListResponse,
     AdjustmentResponse,
+    AdjustmentType,
     AdjustmentUpdate,
     MyAdjustmentListResponse,
     MyAdjustmentResponse,
@@ -146,7 +147,7 @@ async def create_adjustment(
     "/adjustments",
     summary="Список ручных начислений организации",
     description=(
-        "Активные начисления под фильтром (member_id/shift_id/category_id/период), "
+        "Активные начисления под фильтром (member_id/shift_id/category_id/период/type), "
         "occurred_at DESC. Owner/admin."
     ),
 )
@@ -167,6 +168,11 @@ async def list_adjustments(
         None, description="Верхняя граница по occurred_at, включительно (UTC)"
     ),
     include_deleted: bool = Query(False, description="Включить отменённые начисления"),
+    adjustment_type: AdjustmentType | None = Query(
+        None,
+        alias="type",
+        description="Знак суммы: credit — доплаты (> 0), debit — удержания (< 0); без него — все",
+    ),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ) -> ApiResponse:
@@ -180,6 +186,7 @@ async def list_adjustments(
         date_from=date_from,
         date_to=date_to,
         include_deleted=include_deleted,
+        adjustment_type=adjustment_type,
         limit=limit,
         offset=offset,
     )

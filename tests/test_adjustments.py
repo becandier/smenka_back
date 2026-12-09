@@ -395,6 +395,62 @@ async def test_list_adjustments_filters_and_pagination(
     assert len(page["items"]) == 1
 
 
+async def test_list_adjustments_type_filter_with_pagination(
+    client, owner_headers, org, employee_member, emp2_member
+):
+    """penalties_list: `type=credit|debit` фильтрует по знаку на сервере — и items, и total."""
+    rows = [
+        (employee_member, 1000, "2026-06-10T00:00:00Z"),
+        (employee_member, -2000, "2026-06-20T00:00:00Z"),
+        (emp2_member, 3000, "2026-06-15T00:00:00Z"),
+        (emp2_member, -700, "2026-06-05T00:00:00Z"),
+        (employee_member, 500, "2026-06-25T00:00:00Z"),
+    ]
+    for member, amount, occurred_at in rows:
+        resp = await _create_adjustment(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(member.id),
+            amount_minor=amount,
+            reason="x",
+            occurred_at=occurred_at,
+        )
+        assert resp.status_code == 201, resp.text
+
+    url = f"/api/v1/organizations/{org.id}/adjustments"
+
+    async def page(**params: Any) -> Any:
+        resp = await client.get(url, headers=owner_headers, params=params)
+        assert resp.status_code == 200, resp.text
+        return _data(resp)
+
+    # Без параметра — как раньше: все записи.
+    assert (await page())["total"] == 5
+
+    # credit: страницы считаются по отфильтрованным, occurred_at DESC.
+    credit_p1 = await page(type="credit", limit=2, offset=0)
+    credit_p2 = await page(type="credit", limit=2, offset=2)
+    assert credit_p1["total"] == credit_p2["total"] == 3
+    assert [i["amount_minor"] for i in credit_p1["items"]] == [500, 3000]
+    assert [i["amount_minor"] for i in credit_p2["items"]] == [1000]
+
+    debit_p1 = await page(type="debit", limit=1, offset=0)
+    debit_p2 = await page(type="debit", limit=1, offset=1)
+    assert debit_p1["total"] == debit_p2["total"] == 2
+    assert [i["amount_minor"] for i in debit_p1["items"]] == [-2000]
+    assert [i["amount_minor"] for i in debit_p2["items"]] == [-700]
+
+    # Сочетается с остальными фильтрами через И.
+    emp2_debit = await page(type="debit", member_id=str(emp2_member.id))
+    assert emp2_debit["total"] == 1
+    assert [i["amount_minor"] for i in emp2_debit["items"]] == [-700]
+
+    invalid = await client.get(url, headers=owner_headers, params={"type": "refund"})
+    assert invalid.status_code == 422
+    assert _err(invalid) == "VALIDATION_ERROR"
+
+
 # --- B3: правка --------------------------------------------------------------------
 async def test_update_adjustment(client, owner_headers, db_session, org, employee_member):
     a = _data(

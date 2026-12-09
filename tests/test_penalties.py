@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.security import hash_password
@@ -394,6 +394,7 @@ async def test_create_custom_penalty(
     assert data["template_id"] is None
     assert data["shift_id"] is None
     assert data["created_by_user_id"] == str(owner.id)
+    assert data["created_by_name"] == "Owner"
 
 
 async def test_penalty_snapshot_from_template(client, owner_headers, org, employee_member):
@@ -632,6 +633,93 @@ async def test_list_penalties_filters_and_pagination(
     )
     assert page["total"] == 3
     assert len(page["items"]) == 1
+
+
+async def test_penalty_created_by_name_list_and_detail(
+    client,
+    owner_headers,
+    admin_headers,
+    db_session,
+    org,
+    employee_member,
+    emp2_member,
+    admin_member,
+):
+    """penalties_list: список и деталь отдают имя назначившего, у каждого штрафа — своего."""
+    by_owner = _data(
+        await _create_penalty(
+            client,
+            owner_headers,
+            org.id,
+            member_id=str(employee_member.id),
+            reason="от владельца",
+            amount_minor=1000,
+            occurred_at="2026-06-10T00:00:00Z",
+        )
+    )
+    by_admin = _data(
+        await _create_penalty(
+            client,
+            admin_headers,
+            org.id,
+            member_id=str(emp2_member.id),
+            reason="от админа",
+            amount_minor=2000,
+            occurred_at="2026-06-20T00:00:00Z",
+        )
+    )
+    assert by_owner["created_by_name"] == "Owner"
+    assert by_admin["created_by_name"] == "Org Admin"
+
+    expected = {by_owner["id"]: "Owner", by_admin["id"]: "Org Admin"}
+
+    listed = _data(
+        await client.get(f"/api/v1/organizations/{org.id}/penalties", headers=owner_headers)
+    )
+    assert {i["id"]: i["created_by_name"] for i in listed["items"]} == expected
+
+    for penalty_id, name in expected.items():
+        detail = await client.get(
+            f"/api/v1/organizations/{org.id}/penalties/{penalty_id}", headers=owner_headers
+        )
+        assert detail.status_code == 200, detail.text
+        assert _data(detail)["created_by_name"] == name
+
+    # Правка другим админом не меняет назначившего: имя — по created_by_user_id.
+    patched = await client.patch(
+        f"/api/v1/organizations/{org.id}/penalties/{by_owner['id']}",
+        headers=admin_headers,
+        json={"comment": "уточнение"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert _data(patched)["created_by_name"] == "Owner"
+
+    # Без N+1: число запросов к users не растёт с числом штрафов и назначивших на странице.
+    async def users_queries(limit: int) -> int:
+        count = 0
+
+        def on_execute(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+            nonlocal count
+            if "from users" in statement.lower():
+                count += 1
+
+        sync_engine = db_session.bind.sync_engine
+        event.listen(sync_engine, "before_cursor_execute", on_execute)
+        try:
+            resp = await client.get(
+                f"/api/v1/organizations/{org.id}/penalties",
+                headers=owner_headers,
+                params={"limit": limit},
+            )
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", on_execute)
+        assert resp.status_code == 200, resp.text
+        assert len(_data(resp)["items"]) == min(limit, 2)
+        return count
+
+    one_item = await users_queries(limit=1)
+    assert one_item >= 1  # слушатель действительно видит запросы приложения
+    assert await users_queries(limit=50) == one_item
 
 
 async def test_get_and_soft_delete_penalty(

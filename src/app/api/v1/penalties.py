@@ -46,7 +46,7 @@ async def _build_penalty_payloads(
     session: AsyncSession,
     penalties: list[Penalty],
 ) -> list[PenaltyResponse]:
-    """Обогатить штрафы именем/UUID сотрудника (member → user) без N+1."""
+    """Обогатить штрафы именем/UUID сотрудника (member → user) и назначившего, без N+1."""
     if not penalties:
         return []
     member_ids = {p.member_id for p in penalties}
@@ -60,7 +60,7 @@ async def _build_penalty_payloads(
     members_rows = members_result.all()
     user_by_member = {row.id: row.user_id for row in members_rows}
     display_name_by_member = {row.id: row.display_name for row in members_rows}
-    user_ids = set(user_by_member.values())
+    user_ids = set(user_by_member.values()) | {p.created_by_user_id for p in penalties}
     users_result = await session.execute(select(User.id, User.name).where(User.id.in_(user_ids)))
     name_by_user = dict(users_result.tuples().all())
 
@@ -83,6 +83,7 @@ async def _build_penalty_payloads(
                 occurred_at=p.occurred_at,
                 comment=p.comment,
                 created_by_user_id=str(p.created_by_user_id),
+                created_by_name=name_by_user.get(p.created_by_user_id, "Unknown"),
                 is_deleted=p.is_deleted,
                 deleted_at=p.deleted_at,
                 created_at=p.created_at,

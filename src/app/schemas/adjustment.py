@@ -1,3 +1,4 @@
+import enum
 import uuid
 from datetime import datetime
 from typing import Annotated
@@ -10,6 +11,13 @@ CategoryName = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=100),
 ]
+
+
+class AdjustmentType(enum.StrEnum):
+    """Фильтр списка начислений по знаку суммы."""
+
+    credit = "credit"  # доплата, amount_minor > 0
+    debit = "debit"  # удержание, amount_minor < 0
 
 
 def _validate_nonzero(value: int) -> int:
