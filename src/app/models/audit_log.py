@@ -21,6 +21,7 @@ class AuditAction(enum.StrEnum):
     member_role_update = "member.role_update"
     member_display_name_update = "member.display_name_update"
     member_create = "member.create"
+    member_attach = "member.attach"
     member_password_reset = "member.password_reset"  # noqa: S105 — код действия, не пароль
     # Не из явного списка ТЗ admin_created_accounts (там перечислены только
     # member.create/member.password_reset) — добавлено по аналогии с
