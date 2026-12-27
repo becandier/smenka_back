@@ -94,3 +94,41 @@ class ResetPasswordResponse(BaseModel):
     user_id: str
     login: str | None = Field(default=None, description="Логин учётки (null, если не задан)")
     password: str = Field(description="Новый пароль в открытом виде — показывается один раз")
+
+
+class MemberCandidateResponse(BaseModel):
+    id: str = Field(description="UUID существующего пользователя")
+    name: str = Field(description="ФИО пользователя")
+    email: str | None = Field(default=None, description="Email (null, если не задан)")
+    login: str | None = Field(default=None, description="Логин (null, если не задан)")
+
+
+class MemberCandidateListResponse(BaseModel):
+    items: list[MemberCandidateResponse]
+    total: int = Field(description="Всего кандидатов под фильтр без учёта пагинации")
+    limit: int
+    offset: int
+
+
+class MemberAttachRequest(BaseModel):
+    user_id: uuid.UUID = Field(description="UUID существующего пользователя")
+    role: Literal["employee", "admin"] = Field(
+        default="employee",
+        description="Системная роль: employee (по умолчанию) или admin — "
+        "роль admin доступна только полному администратору "
+        "(owner / admin / super_admin)",
+    )
+    role_id: uuid.UUID | None = Field(
+        default=None,
+        description="UUID кастомной роли целевой организации",
+    )
+    access_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description="UUID профиля доступа (access_profiles): только с role=employee "
+        "(иначе 409 ACCESS_PROFILE_REQUIRES_EMPLOYEE) и только полным администратором",
+    )
+    display_name: str | None = Field(
+        default=None,
+        description="Имя сотрудника в этой организации (member_display_name); "
+        "нормализация и лимит 100 символов — на сервере",
+    )

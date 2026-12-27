@@ -18,6 +18,9 @@ from src.app.schemas.audit import AuditLogEntry, AuditLogListResponse
 from src.app.schemas.base import ApiResponse
 from src.app.schemas.checklist import OrgChecklistInstanceListResponse
 from src.app.schemas.member_account import (
+    MemberAttachRequest,
+    MemberCandidateListResponse,
+    MemberCandidateResponse,
     MemberCreateRequest,
     MemberCreateResponse,
     ResetPasswordRequest,
@@ -493,6 +496,106 @@ async def list_members(
             items=[_member_to_response(m, current_rates.get(m.id)) for m in members],
         ).model_dump(mode="json")
     )
+
+
+@router.get(
+    "/{org_id}/members/candidates",
+    summary="Кандидаты для привязки в организацию (attach_existing_member)",
+    description=(
+        "Список существующих пользователей, доступных текущему актору для "
+        "привязки в организацию. Доступно полным администраторам "
+        "(owner / admin / super_admin) и обладателям профиля с правом "
+        "members:manage. Для не-super_admin область видимости ограничена "
+        "участниками и владельцами других активных организаций, которыми "
+        "актор управляет как полный администратор, а также учётками с "
+        "created_by_org_id == org_id. Исключает владельца и текущих участников "
+        "целевой организации."
+    ),
+)
+async def list_attach_candidates(
+    org_id: uuid.UUID,
+    user: CurrentUserDep,
+    session: SessionDep,
+    search: str | None = Query(
+        default=None,
+        max_length=100,
+        description="Регистронезависимый поиск по имени, email или логину",
+    ),
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+) -> ApiResponse:
+    users, total = await member_account_service.list_attach_candidates(
+        session,
+        org_id,
+        user.id,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+    return ApiResponse.success(
+        MemberCandidateListResponse(
+            items=[
+                MemberCandidateResponse(
+                    id=str(u.id),
+                    name=u.name,
+                    email=u.email,
+                    login=u.login,
+                )
+                for u in users
+            ],
+            total=total,
+            limit=limit,
+            offset=offset,
+        ).model_dump(mode="json")
+    )
+
+
+@router.post(
+    "/{org_id}/members/attach",
+    status_code=201,
+    summary="Привязать существующего пользователя (attach_existing_member)",
+    description=(
+        "Привязывает уже существующего пользователя к организации с выбранной "
+        "ролью, кастомной ролью, профилем доступа и display_name. Не меняет "
+        "пароль и created_by_org_id пользователя. Для не-super_admin проверяет "
+        "границу видимости (чужие пользователи → 404 USER_NOT_FOUND)."
+    ),
+)
+async def attach_member(
+    org_id: uuid.UUID,
+    body: MemberAttachRequest,
+    user: CurrentUserDep,
+    session: SessionDep,
+    request: Request,
+) -> ApiResponse:
+    member = await member_account_service.attach_member(
+        session,
+        org_id,
+        user.id,
+        user_id=body.user_id,
+        role=body.role,
+        role_id=body.role_id,
+        access_profile_id=body.access_profile_id,
+        display_name=body.display_name,
+    )
+    await audit_service.record(
+        session,
+        action=AuditAction.member_attach,
+        resource_type=AuditResource.member,
+        organization_id=org_id,
+        actor_user_id=user.id,
+        resource_id=member.id,
+        summary={
+            "user_id": str(member.user_id),
+            "role": member.role.value,
+            "access_profile_id": (
+                str(member.access_profile_id) if member.access_profile_id else None
+            ),
+        },
+        ip_address=get_client_ip(request),
+    )
+    await session.commit()
+    return ApiResponse.success(_member_to_response(member))
 
 
 async def _current_rates_if_allowed(

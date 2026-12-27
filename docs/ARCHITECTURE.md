@@ -1,6 +1,27 @@
 # Архитектура — текущее состояние
 
-Последнее обновление: 2026-12-09 (penalty_notifications — уведомление сотруднику о
+Последнее обновление: 2026-12-27 (attach_existing_member — привязка существующего
+пользователя в организацию). Два новых эндпоинта в `api/v1/organizations.py`
+(зарегистрированы до параметризованных `/{org_id}/members/{member_user_id}`):
+`GET /organizations/{org_id}/members/candidates` (поиск кандидатов с `search` по
+`name`/`email`/`login`, экранирование `%`/`_`/`\` в `ILIKE`, пагинация `limit`/`offset`,
+сортировка `lower(name) ASC, id ASC`, не блокируется подпиской) и
+`POST /organizations/{org_id}/members/attach` (201, возвращает `MemberResponse`,
+пишет `audit_logs` с новым `AuditAction.member_attach = "member.attach"`). Сервис
+`services/member_account.py` (`list_attach_candidates`, `attach_member`) держит
+единую серверную межтенантную изоляцию (`_visible_user_condition`): `super_admin`
+видит всю платформу за вычетом `org.owner_id` и текущих участников; остальные
+(`owner`/`admin`/обладатель `members:manage`) — только участников и владельцев других
+активных организаций, где актор полный админ, плюс учётки с `created_by_org_id == org_id`
+(чужие в `attach` → `404 USER_NOT_FOUND`). Соблюдены ADR-004 (`403` права/эскалация →
+`402` подписка → `402` лимит → доменные проверки), ADR-001 (`400 OWNER_CANNOT_JOIN`),
+ADR-006 (`409 ACCESS_PROFILE_REQUIRES_EMPLOYEE`, `404 ACCESS_PROFILE_NOT_FOUND`),
+перехват гонки `uq_org_member` → `409 ALREADY_MEMBER`, сохранность `users.created_by_org_id`.
+Схемы — `schemas/member_account.py` (`MemberCandidateResponse`,
+`MemberCandidateListResponse`, `MemberAttachRequest`). Миграций нет. Подробности —
+`docs/tasks/attach_existing_member/backend.md`.
+
+Предыдущее обновление: 2026-12-09 (penalty_notifications — уведомление сотруднику о
 штрафе). Новый `NotificationType.penalty_changed`: `services/penalty.py` создаёт его
 сотруднику штрафа (`OrganizationMember.user_id`, owner не member — не получает) при
 назначении, правке, снятии и восстановлении, в той же транзакции через
