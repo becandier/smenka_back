@@ -46,7 +46,13 @@ from src.app.models.knowledge import (
     KnowledgeSubjectType,
 )
 from src.app.models.member_rate import OrganizationMemberRate, RateType
-from src.app.models.notification import Notification, NotificationPushStatus, NotificationType
+from src.app.models.notification import (
+    Notification,
+    NotificationGroup,
+    NotificationPushStatus,
+    NotificationType,
+)
+from src.app.models.notification_preference import UserNotificationPreference
 from src.app.models.oauth import (
     OAuthClientType,
     OAuthIdentity,
@@ -113,6 +119,7 @@ __all__ = [
     "KnowledgeSubjectType",
     "MemberRole",
     "Notification",
+    "NotificationGroup",
     "NotificationPushStatus",
     "NotificationType",
     "OAuthClientType",
@@ -163,6 +170,7 @@ __all__ = [
     "TestQuestionType",
     "TestTemplate",
     "User",
+    "UserNotificationPreference",
     "UserPreference",
     "VerificationCode",
     "WorkLocation",

@@ -6,6 +6,18 @@
 
 ---
 
+## Фича — Личные настройки уведомлений по организациям и группам (`notification_preferences`) `[~]`
+ТЗ: `../../docs/tasks/notification_preferences/backend.md`  STATUS: `../../docs/tasks/notification_preferences/STATUS.md`
+- [x] Таблица `user_notification_preferences` (opt-out `enabled` + `disabled_groups` JSONB, `uq_user_notification_pref_user_org`, `ix_user_notification_pref_org_user`, FK `ON DELETE CASCADE`) + индекс `ix_notifications_user_org_created` на `notifications`; миграция `f8a1b2c3d4e5` (`lock_timeout = '5s'`, обратима)
+- [x] `NotificationGroup` (7 групп) и `TYPE_TO_GROUP` (покрыты все 9 `NotificationType`, неизвестные будущие типы — fail-open при `enabled=true`)
+- [x] `GET /api/v1/notifications/preferences` (все активные организации пользователя одним запросом, `available_groups` по роли и активному профилю `checklist_instances ≥ view`, сортировка `lower(name), id`) и `PATCH /api/v1/notifications/preferences/{organization_id}` (объявлены до `/{notification_id}`, атомарный PostgreSQL upsert `ON CONFLICT DO UPDATE` со слиянием `disabled_groups` в SQL, без блокировки по `SUBSCRIPTION_INACTIVE`)
+- [x] Фильтрация на всех 4 путях создания уведомлений: async `create_notification` (`Notification | None`), async `bulk_create_notifications` (1 batch-запрос без N+1), sync `checklist_notification._add_notifications` (`skipped/no_recipients` в R2 при 0 получателях и для `employee`, и для `managers`), sync `tasks/subscriptions._notify` (с сохранением обновления `last_expiry_notice_days` и записи `SubscriptionEvent(auto_suspended)`)
+- [x] Опциональный query `organization_id` в `GET /api/v1/notifications`, `GET /api/v1/notifications/unread-count`, `POST /api/v1/notifications/read-all`
+- [x] Тесты `tests/test_notification_preferences.py` и `tests/test_notifications.py` (`TestOrganizationFilter`)
+- [ ] Мердж в `main` — за оркестратором (см. `STATUS.md`)
+
+---
+
 ## Фича — Штрафы в журнале смен (`shift_penalties_column`) `[~]`
 ТЗ: `../../docs/tasks/shift_penalties_column/backend.md`  STATUS: `../../docs/tasks/shift_penalties_column/STATUS.md`
 - [x] `penalties_summary` `{count, total_minor, currency}` в списке и детали смен организации; `null` без права `penalties`/`view` и в персональном контексте; без тарифного гейтинга

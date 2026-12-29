@@ -50,6 +50,7 @@ from src.app.models.work_location import WorkLocation
 from src.app.services.checklist_template import get_notification_rules_for_templates
 from src.app.services.common import profile_permissions
 from src.app.services.entitlements import READ_ONLY_STATUSES, compute_effective_status
+from src.app.services.notification_preference import filter_allowed_user_ids_sync
 
 logger = get_logger(__name__)
 
@@ -377,8 +378,9 @@ def _add_notifications(
     body: str,
     payload: dict[str, Any],
 ) -> int:
+    allowed_ids = filter_allowed_user_ids_sync(session, org_id, user_ids, type_.value)
     count = 0
-    for user_id in user_ids:
+    for user_id in allowed_ids:
         session.add(
             Notification(
                 user_id=user_id,

@@ -32,6 +32,35 @@ class NotificationType(enum.StrEnum):
     checklist_incomplete = "checklist_incomplete"  # руководителям: смена закрыта
 
 
+class NotificationGroup(enum.StrEnum):
+    """Группы событий для личных настроек уведомлений (`notification_preferences`).
+
+    Порядок элементов определяет канонический порядок `available_groups` в API
+    и порядок нормализации `disabled_groups` в БД.
+    """
+
+    manager_checklists = "manager_checklists"
+    subscription = "subscription"
+    employee_checklists = "employee_checklists"
+    employee_shifts = "employee_shifts"
+    employee_tests = "employee_tests"
+    employee_adjustments = "employee_adjustments"
+    employee_penalties = "employee_penalties"
+
+
+TYPE_TO_GROUP: dict[str, NotificationGroup] = {
+    NotificationType.checklist_overdue.value: NotificationGroup.manager_checklists,
+    NotificationType.checklist_incomplete.value: NotificationGroup.manager_checklists,
+    NotificationType.subscription_expiring.value: NotificationGroup.subscription,
+    NotificationType.subscription_suspended.value: NotificationGroup.subscription,
+    NotificationType.checklist_reminder.value: NotificationGroup.employee_checklists,
+    NotificationType.shift_manual_changed.value: NotificationGroup.employee_shifts,
+    NotificationType.test_assigned.value: NotificationGroup.employee_tests,
+    NotificationType.payroll_adjustment_changed.value: NotificationGroup.employee_adjustments,
+    NotificationType.penalty_changed.value: NotificationGroup.employee_penalties,
+}
+
+
 class NotificationPushStatus(enum.StrEnum):
     """Отметка отправки push (`web_push`).
 
@@ -61,6 +90,13 @@ class Notification(Base):
     __table_args__ = (
         # Лента пользователя: created_at DESC — самые свежие сверху.
         Index("ix_notifications_user_created", "user_id", text("created_at DESC")),
+        # Фильтр ленты по организации (GET /notifications?organization_id=...).
+        Index(
+            "ix_notifications_user_org_created",
+            "user_id",
+            "organization_id",
+            text("created_at DESC"),
+        ),
         # Счётчик непрочитанных / фильтр unread=true.
         Index("ix_notifications_user_unread", "user_id", "is_read"),
         # Выборка push-задачи: только ожидающие отправки, старые первыми.
