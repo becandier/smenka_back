@@ -254,3 +254,120 @@ class TestMarkAllRead:
     async def test_no_unread_returns_zero(self, client: AsyncClient, auth_headers):
         resp = await client.post("/api/v1/notifications/read-all", headers=auth_headers)
         assert _data(resp) == {"updated": 0}
+
+
+class TestOrganizationFilter:
+    async def test_list_unread_count_and_read_all_by_organization_id(
+        self,
+        client: AsyncClient,
+        auth_headers,
+        verified_user: User,
+        db_session: AsyncSession,
+    ):
+        other_owner = await _create_user(db_session, "org-filter-owner@example.com")
+        # Пользователь даже не обязан состоять в организации сейчас (мог выйти).
+        org_a = Organization(name="Org A", owner_id=other_owner.id)
+        org_b = Organization(name="Org B", owner_id=other_owner.id)
+        db_session.add_all([org_a, org_b])
+        await db_session.commit()
+
+        n_a1 = await _make_notification(
+            db_session,
+            verified_user.id,
+            title="A unread 1",
+            organization_id=org_a.id,
+            is_read=False,
+        )
+        await _make_notification(
+            db_session,
+            verified_user.id,
+            title="A read",
+            organization_id=org_a.id,
+            is_read=True,
+        )
+        await _make_notification(
+            db_session,
+            verified_user.id,
+            title="A unread 2",
+            organization_id=org_a.id,
+            is_read=False,
+        )
+        n_b = await _make_notification(
+            db_session,
+            verified_user.id,
+            title="B unread",
+            organization_id=org_b.id,
+            is_read=False,
+        )
+        n_personal = await _make_notification(
+            db_session,
+            verified_user.id,
+            title="Personal unread",
+            organization_id=None,
+            is_read=False,
+        )
+
+        # GET /notifications?organization_id=org_a
+        list_a = await client.get(
+            "/api/v1/notifications",
+            headers=auth_headers,
+            params={"organization_id": str(org_a.id)},
+        )
+        assert list_a.status_code == 200
+        data_a = _data(list_a)
+        assert data_a["total"] == 3
+        assert [item["title"] for item in data_a["items"]] == [
+            "A unread 2",
+            "A read",
+            "A unread 1",
+        ]
+
+        # Комбинация organization_id + unread=true
+        list_a_unread = await client.get(
+            "/api/v1/notifications",
+            headers=auth_headers,
+            params={"organization_id": str(org_a.id), "unread": "true"},
+        )
+        assert _data(list_a_unread)["total"] == 2
+
+        # GET /notifications/unread-count с фильтром и без
+        cnt_all = await client.get("/api/v1/notifications/unread-count", headers=auth_headers)
+        assert _data(cnt_all) == {"count": 4}
+        cnt_a = await client.get(
+            "/api/v1/notifications/unread-count",
+            headers=auth_headers,
+            params={"organization_id": str(org_a.id)},
+        )
+        assert _data(cnt_a) == {"count": 2}
+        cnt_b = await client.get(
+            "/api/v1/notifications/unread-count",
+            headers=auth_headers,
+            params={"organization_id": str(org_b.id)},
+        )
+        assert _data(cnt_b) == {"count": 1}
+
+        # POST /notifications/read-all?organization_id=org_a — помечает только org_a
+        read_a = await client.post(
+            "/api/v1/notifications/read-all",
+            headers=auth_headers,
+            params={"organization_id": str(org_a.id)},
+        )
+        assert read_a.status_code == 200
+        assert _data(read_a) == {"updated": 2}
+
+        await db_session.refresh(n_a1)
+        await db_session.refresh(n_b)
+        await db_session.refresh(n_personal)
+        assert n_a1.is_read is True
+        assert n_b.is_read is False
+        assert n_personal.is_read is False
+
+        # Общий счётчик уменьшился ровно на 2 (остались B и Personal)
+        cnt_after = await client.get("/api/v1/notifications/unread-count", headers=auth_headers)
+        assert _data(cnt_after) == {"count": 2}
+        cnt_a_after = await client.get(
+            "/api/v1/notifications/unread-count",
+            headers=auth_headers,
+            params={"organization_id": str(org_a.id)},
+        )
+        assert _data(cnt_a_after) == {"count": 0}
