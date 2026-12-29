@@ -12,9 +12,9 @@
 """
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -121,7 +121,11 @@ def _format_overlap_message(
     """Форматирует интервал конфликтующей смены в часовом поясе организации
     для сообщения об ошибке `SHIFT_OVERLAP`.
     """
-    tz = ZoneInfo(org_timezone)
+    tz: tzinfo
+    try:
+        tz = ZoneInfo(org_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = UTC
     now_year = datetime.now(tz).year
 
     def _fmt_date(dt: datetime) -> str:
@@ -173,7 +177,7 @@ async def _check_overlap(
     result = await session.execute(
         select(Shift.started_at, Shift.finished_at)
         .where(*conditions)
-        .order_by(Shift.started_at.desc())
+        .order_by(Shift.started_at.desc(), Shift.id.desc())
         .limit(1)
     )
     conflict = result.first()

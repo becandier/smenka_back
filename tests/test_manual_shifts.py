@@ -415,6 +415,15 @@ def test_format_overlap_message_open_shift():
     assert msg == "У сотрудника уже есть открытая смена с 10.06 10:24"
 
 
+def test_format_overlap_message_invalid_timezone_falls_back_to_utc():
+    year = datetime.now(UTC).year
+    started_at = datetime(year, 6, 10, 7, 24, tzinfo=UTC)
+    finished_at = datetime(year, 6, 10, 7, 28, tzinfo=UTC)
+    for bad_tz in ("Invalid/Timezone", ""):
+        msg = _format_overlap_message(started_at, finished_at, bad_tz)
+        assert msg == "У сотрудника уже есть смена 10.06 07:24–07:28"
+
+
 # --- R2: пересечения -------------------------------------------------------------
 async def test_create_manual_shift_overlap_409(
     client, owner_headers, db_session, org, employee_member, verified_user
