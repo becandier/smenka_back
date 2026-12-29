@@ -12,9 +12,9 @@
 """
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -113,6 +113,40 @@ def _validate_interval(started_at: datetime, finished_at: datetime) -> None:
         raise ShiftError("VALIDATION_ERROR", "finished_at не может быть в будущем", 422)
 
 
+def _format_overlap_message(
+    started_at: datetime,
+    finished_at: datetime | None,
+    org_timezone: str,
+) -> str:
+    """Форматирует интервал конфликтующей смены в часовом поясе организации
+    для сообщения об ошибке `SHIFT_OVERLAP`.
+    """
+    tz: tzinfo
+    try:
+        tz = ZoneInfo(org_timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = UTC
+    now_year = datetime.now(tz).year
+
+    def _fmt_date(dt: datetime) -> str:
+        return f"{dt:%d.%m}" if dt.year == now_year else f"{dt:%d.%m.%Y}"
+
+    start_local = ensure_utc(started_at).astimezone(tz)
+    start_date = _fmt_date(start_local)
+    if finished_at is None:
+        return f"У сотрудника уже есть открытая смена с {start_date} {start_local:%H:%M}"
+
+    end_local = ensure_utc(finished_at).astimezone(tz)
+    if start_local.date() == end_local.date():
+        return f"У сотрудника уже есть смена {start_date} {start_local:%H:%M}–{end_local:%H:%M}"
+
+    end_date = _fmt_date(end_local)
+    return (
+        f"У сотрудника уже есть смена {start_date} {start_local:%H:%M} "
+        f"– {end_date} {end_local:%H:%M}"
+    )
+
+
 async def _check_overlap(
     session: AsyncSession,
     org_id: uuid.UUID,
@@ -120,6 +154,7 @@ async def _check_overlap(
     started_at: datetime,
     finished_at: datetime,
     *,
+    org_timezone: str,
     exclude_shift_id: uuid.UUID | None = None,
 ) -> None:
     """R2: запрет пересечений с любой другой неудалённой сменой того же сотрудника
@@ -127,7 +162,7 @@ async def _check_overlap(
     считается открытой до бесконечности — эквивалентно «открыта до `now`»,
     поскольку R1 запрещает `started_at` проверяемого интервала быть в будущем
     (он неизбежно раньше произвольного «сейчас» соседа). Касание границами —
-    не пересечение (строгие неравенства). Один индексируемый EXISTS-запрос —
+    не пересечение (строгие неравенства). Один индексируемый запрос с `LIMIT 1` —
     без загрузки всей истории смен сотрудника в Python.
     """
     conditions = [
@@ -139,9 +174,19 @@ async def _check_overlap(
     ]
     if exclude_shift_id is not None:
         conditions.append(Shift.id != exclude_shift_id)
-    result = await session.execute(select(Shift.id).where(*conditions).limit(1))
-    if result.scalar_one_or_none() is not None:
-        raise ShiftError("SHIFT_OVERLAP", "Интервал пересекается с другой сменой сотрудника", 409)
+    result = await session.execute(
+        select(Shift.started_at, Shift.finished_at)
+        .where(*conditions)
+        .order_by(Shift.started_at.desc(), Shift.id.desc())
+        .limit(1)
+    )
+    conflict = result.first()
+    if conflict is not None:
+        raise ShiftError(
+            "SHIFT_OVERLAP",
+            _format_overlap_message(conflict.started_at, conflict.finished_at, org_timezone),
+            409,
+        )
 
 
 def _validate_pauses(
@@ -281,7 +326,9 @@ async def create_manual_shift(
     if work_location_id is not None:
         resolved_location_id = await _require_org_location(session, org_id, work_location_id)
 
-    await _check_overlap(session, org_id, user_id, started_at, finished_at)
+    await _check_overlap(
+        session, org_id, user_id, started_at, finished_at, org_timezone=org.timezone
+    )
 
     schedule_id = schedule_name = None
     scheduled_start_at = scheduled_end_at = None
@@ -398,6 +445,7 @@ async def update_manual_shift(
             shift.user_id,
             new_started_at,
             effective_end,
+            org_timezone=org.timezone,
             exclude_shift_id=shift.id,
         )
 
@@ -588,6 +636,7 @@ async def restore_shift(
         shift.user_id,
         shift.started_at,
         effective_end,
+        org_timezone=org.timezone,
         exclude_shift_id=shift.id,
     )
 

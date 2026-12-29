@@ -4,6 +4,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import AsyncClient
@@ -18,6 +19,7 @@ from src.app.models.shift import Pause, Shift, ShiftStatus
 from src.app.models.user import User
 from src.app.models.work_location import WorkLocation
 from src.app.models.work_schedule import WorkSchedule
+from src.app.services.manual_shift import _format_overlap_message
 
 
 def _data(resp: Any) -> Any:
@@ -26,6 +28,17 @@ def _data(resp: Any) -> Any:
 
 def _err(resp: Any) -> str:
     return resp.json()["error"]["code"]
+
+
+def _err_msg(resp: Any) -> str:
+    return resp.json()["error"]["message"]
+
+
+def _fmt_expected_date(dt_utc: datetime, tz_name: str = "Europe/Moscow") -> str:
+    tz = ZoneInfo(tz_name)
+    local = dt_utc.astimezone(tz)
+    now_year = datetime.now(tz).year
+    return f"{local:%d.%m}" if local.year == now_year else f"{local:%d.%m.%Y}"
 
 
 # --- fixtures ------------------------------------------------------------------
@@ -369,6 +382,48 @@ async def test_create_manual_shift_in_future(
     assert _err(resp) == "VALIDATION_ERROR"
 
 
+# --- форматирование сообщения SHIFT_OVERLAP --------------------------------------
+def test_format_overlap_message_same_day_moscow():
+    year = datetime.now(ZoneInfo("Europe/Moscow")).year
+    started_at = datetime(year, 6, 10, 7, 24, tzinfo=UTC)
+    finished_at = datetime(year, 6, 10, 7, 28, tzinfo=UTC)
+    msg = _format_overlap_message(started_at, finished_at, "Europe/Moscow")
+    assert msg == "У сотрудника уже есть смена 10.06 10:24–10:28"
+
+
+def test_format_overlap_message_overnight_crossing_midnight_in_org_tz():
+    year = datetime.now(ZoneInfo("Europe/Moscow")).year
+    # Оба timestamp в один день UTC, но в Europe/Moscow (UTC+3) переход через полночь
+    started_at = datetime(year, 6, 10, 20, 15, tzinfo=UTC)
+    finished_at = datetime(year, 6, 10, 22, 45, tzinfo=UTC)
+    msg = _format_overlap_message(started_at, finished_at, "Europe/Moscow")
+    assert msg == "У сотрудника уже есть смена 10.06 23:15 – 11.06 01:45"
+
+
+def test_format_overlap_message_different_year():
+    other_year = datetime.now(ZoneInfo("Europe/Moscow")).year - 1
+    started_at = datetime(other_year, 12, 15, 7, 0, tzinfo=UTC)
+    finished_at = datetime(other_year, 12, 15, 15, 30, tzinfo=UTC)
+    msg = _format_overlap_message(started_at, finished_at, "Europe/Moscow")
+    assert msg == f"У сотрудника уже есть смена 15.12.{other_year} 10:00–18:30"
+
+
+def test_format_overlap_message_open_shift():
+    year = datetime.now(ZoneInfo("Europe/Moscow")).year
+    started_at = datetime(year, 6, 10, 7, 24, tzinfo=UTC)
+    msg = _format_overlap_message(started_at, None, "Europe/Moscow")
+    assert msg == "У сотрудника уже есть открытая смена с 10.06 10:24"
+
+
+def test_format_overlap_message_invalid_timezone_falls_back_to_utc():
+    year = datetime.now(UTC).year
+    started_at = datetime(year, 6, 10, 7, 24, tzinfo=UTC)
+    finished_at = datetime(year, 6, 10, 7, 28, tzinfo=UTC)
+    for bad_tz in ("Invalid/Timezone", ""):
+        msg = _format_overlap_message(started_at, finished_at, bad_tz)
+        assert msg == "У сотрудника уже есть смена 10.06 07:24–07:28"
+
+
 # --- R2: пересечения -------------------------------------------------------------
 async def test_create_manual_shift_overlap_409(
     client, owner_headers, db_session, org, employee_member, verified_user
@@ -384,6 +439,8 @@ async def test_create_manual_shift_overlap_409(
     )
     assert resp.status_code == 409
     assert _err(resp) == "SHIFT_OVERLAP"
+    expected_date = _fmt_expected_date(BASE)
+    assert _err_msg(resp) == f"У сотрудника уже есть смена {expected_date} 12:00–20:00"
 
 
 async def test_create_manual_shift_touching_boundary_ok(
@@ -405,11 +462,12 @@ async def test_create_manual_shift_overlap_with_active_neighbor_409(
     client, owner_headers, db_session, org, employee_member, verified_user
 ):
     """Активная смена-сосед считается открытой до `now` — пересечение с ней тоже 409."""
+    active_start = datetime.now(UTC) - timedelta(hours=1)
     await _make_shift(
         db_session,
         verified_user.id,
         org.id,
-        datetime.now(UTC) - timedelta(hours=1),
+        active_start,
         None,
         status=ShiftStatus.active,
     )
@@ -423,6 +481,10 @@ async def test_create_manual_shift_overlap_with_active_neighbor_409(
     )
     assert resp.status_code == 409
     assert _err(resp) == "SHIFT_OVERLAP"
+    active_local = active_start.astimezone(ZoneInfo("Europe/Moscow"))
+    expected_date = _fmt_expected_date(active_start)
+    msg = _err_msg(resp)
+    assert msg == f"У сотрудника уже есть открытая смена с {expected_date} {active_local:%H:%M}"
 
 
 async def test_create_manual_shift_no_overlap_other_org(
@@ -776,6 +838,39 @@ async def test_update_overlap_409(
     )
     assert resp.status_code == 409
     assert _err(resp) == "SHIFT_OVERLAP"
+    expected_date = _fmt_expected_date(BASE)
+    assert _err_msg(resp) == f"У сотрудника уже есть смена {expected_date} 12:00–16:00"
+
+
+async def test_update_open_shift_started_at_overlap_with_earlier_finished_409(
+    client, owner_headers, db_session, org, employee_member, verified_user
+):
+    """Клиентский сценарий: сдвиг started_at открытой смены назад через
+    более раннюю завершённую смену того же дня показывает её локальный интервал."""
+    day = (datetime.now(ZoneInfo("Europe/Moscow")) - timedelta(days=1)).date()
+    earlier_start = datetime(day.year, day.month, day.day, 7, 24, tzinfo=UTC)
+    earlier_end = datetime(day.year, day.month, day.day, 7, 28, tzinfo=UTC)
+    await _make_shift(db_session, verified_user.id, org.id, earlier_start, earlier_end)
+
+    open_shift = await _make_shift(
+        db_session,
+        verified_user.id,
+        org.id,
+        datetime(day.year, day.month, day.day, 8, 0, tzinfo=UTC),
+        None,
+        status=ShiftStatus.active,
+    )
+    new_start = datetime(day.year, day.month, day.day, 7, 0, tzinfo=UTC)
+
+    resp = await client.patch(
+        f"/api/v1/organizations/{org.id}/shifts/{open_shift.id}",
+        headers=owner_headers,
+        json={"started_at": new_start.isoformat()},
+    )
+    assert resp.status_code == 409
+    assert _err(resp) == "SHIFT_OVERLAP"
+    expected_date = _fmt_expected_date(earlier_start)
+    assert _err_msg(resp) == f"У сотрудника уже есть смена {expected_date} 10:24–10:28"
 
 
 async def test_update_pauses_validation_after_interval_change(
@@ -1132,6 +1227,8 @@ async def test_restore_conflict_409(
     )
     assert resp.status_code == 409
     assert _err(resp) == "SHIFT_OVERLAP"
+    expected_date = _fmt_expected_date(BASE + timedelta(hours=2))
+    assert _err_msg(resp) == f"У сотрудника уже есть смена {expected_date} 14:00–18:00"
 
 
 # --- A5: фильтры списка -----------------------------------------------------------
