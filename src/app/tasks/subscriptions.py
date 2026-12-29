@@ -35,6 +35,7 @@ from src.app.services.entitlements import (
     days_left,
     period_reference,
 )
+from src.app.services.notification_preference import filter_allowed_user_ids_sync
 
 logger = get_logger(__name__)
 
@@ -68,7 +69,8 @@ def _notify(
     body: str,
     payload: dict[str, Any],
 ) -> None:
-    for user_id in user_ids:
+    allowed_ids = filter_allowed_user_ids_sync(session, org.id, user_ids, type_.value)
+    for user_id in allowed_ids:
         session.add(
             Notification(
                 user_id=user_id,

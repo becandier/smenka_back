@@ -16,6 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.core.logging import get_logger
 from src.app.models.notification import Notification
+from src.app.services.notification_preference import (
+    is_notification_allowed,
+    is_notification_allowed_async,
+    load_preferences_batch_async,
+)
 
 logger = get_logger(__name__)
 
@@ -49,9 +54,28 @@ async def create_notification(
     body: str | None = None,
     payload: dict[str, Any] | None = None,
     organization_id: uuid.UUID | None = None,
-) -> Notification:
-    """Создать одно уведомление. Не коммитит — вызывающий код (обычно тот же
-    сервис, что создаёт бизнес-событие) сам управляет транзакцией."""
+) -> Notification | None:
+    """Создать одно уведомление с учётом личных настроек получателя.
+
+    Не коммитит — вызывающий код сам управляет транзакцией. Если уведомление
+    подавлено настройками (`enabled=False` или группа в `disabled_groups`),
+    строка не создаётся и возвращается `None`.
+    """
+    allowed = await is_notification_allowed_async(
+        session,
+        user_id=user_id,
+        organization_id=organization_id,
+        notification_type=type,
+    )
+    if not allowed:
+        logger.info(
+            "notification_suppressed",
+            user_id=str(user_id),
+            organization_id=str(organization_id) if organization_id is not None else None,
+            type=type,
+        )
+        return None
+
     notification = Notification(
         user_id=user_id,
         organization_id=organization_id,
@@ -75,21 +99,51 @@ async def bulk_create_notifications(
     session: AsyncSession,
     items: list[NotificationInput],
 ) -> list[Notification]:
-    """Массовое создание в одной транзакции (напр. назначение теста N сотрудникам).
+    """Массовое создание в одной транзакции с одним batch-запросом настроек (без N+1).
     Не коммитит. Пустой список — no-op."""
     if not items:
         return []
-    notifications = [
-        Notification(
-            user_id=item.user_id,
-            organization_id=item.organization_id,
-            type=item.type,
-            title=item.title,
-            body=item.body,
-            payload=item.payload,
+
+    pairs = {
+        (item.user_id, item.organization_id) for item in items if item.organization_id is not None
+    }
+    prefs_map = await load_preferences_batch_async(session, pairs)
+
+    notifications: list[Notification] = []
+    for item in items:
+        pref = (
+            prefs_map.get((item.user_id, item.organization_id))
+            if item.organization_id is not None
+            else None
         )
-        for item in items
-    ]
+        if not is_notification_allowed(
+            organization_id=item.organization_id,
+            notification_type=item.type,
+            pref=pref,
+        ):
+            logger.info(
+                "notification_suppressed",
+                user_id=str(item.user_id),
+                organization_id=(
+                    str(item.organization_id) if item.organization_id is not None else None
+                ),
+                type=item.type,
+            )
+            continue
+        notifications.append(
+            Notification(
+                user_id=item.user_id,
+                organization_id=item.organization_id,
+                type=item.type,
+                title=item.title,
+                body=item.body,
+                payload=item.payload,
+            )
+        )
+
+    if not notifications:
+        return []
+
     session.add_all(notifications)
     await session.flush()
     logger.info("notifications_bulk_created", count=len(notifications))
@@ -103,10 +157,13 @@ async def list_notifications(
     limit: int = 20,
     offset: int = 0,
     unread: bool | None = None,
+    organization_id: uuid.UUID | None = None,
 ) -> tuple[list[Notification], int]:
     conditions = [Notification.user_id == user_id]
     if unread:
         conditions.append(Notification.is_read.is_(False))
+    if organization_id is not None:
+        conditions.append(Notification.organization_id == organization_id)
 
     total = (
         await session.execute(select(func.count()).select_from(Notification).where(*conditions))
@@ -122,11 +179,17 @@ async def list_notifications(
     return list(result.scalars().all()), total
 
 
-async def count_unread(session: AsyncSession, user_id: uuid.UUID) -> int:
+async def count_unread(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID | None = None,
+) -> int:
+    conditions = [Notification.user_id == user_id, Notification.is_read.is_(False)]
+    if organization_id is not None:
+        conditions.append(Notification.organization_id == organization_id)
     result = await session.execute(
-        select(func.count())
-        .select_from(Notification)
-        .where(Notification.user_id == user_id, Notification.is_read.is_(False))
+        select(func.count()).select_from(Notification).where(*conditions)
     )
     return result.scalar_one()
 
@@ -165,15 +228,21 @@ async def mark_read(
     return notification
 
 
-async def mark_all_read(session: AsyncSession, user_id: uuid.UUID) -> int:
+async def mark_all_read(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID | None = None,
+) -> int:
     """Ставит read_at=now() только непрочитанным. Возвращает число обновлённых."""
     now = datetime.now(UTC)
+    conditions = [Notification.user_id == user_id, Notification.is_read.is_(False)]
+    if organization_id is not None:
+        conditions.append(Notification.organization_id == organization_id)
     result = cast(
         "CursorResult[Any]",
         await session.execute(
-            update(Notification)
-            .where(Notification.user_id == user_id, Notification.is_read.is_(False))
-            .values(is_read=True, read_at=now)
+            update(Notification).where(*conditions).values(is_read=True, read_at=now)
         ),
     )
     await session.flush()
